@@ -20,6 +20,10 @@
 - Always consult `src/engine/universal/types.ts` for supported formats and capabilities.
 - Keep output concise, structured, and free of filler or generic advice.
 
+## File naming
+- Name new files after the feature or behavior they cover, using clear, professional terms and the directory's existing conventions. For example, use `publication-guard.test.js` for tests of publication safeguards.
+- Review new public filenames before committing or pushing. Keep standard suffixes such as `.test.js`; avoid vague, temporary, or internal-workflow labels.
+
 ## Local-only paths
 Keep these repository-root paths ignored. Never stage, force-add, commit, or copy them into deployment assets:
 - `project-notes/`
@@ -39,3 +43,10 @@ Do not publish private note contents or local filesystem paths in public files o
 Keep real `.env` and `.env.*` files untracked at any depth. Only reviewed `.env.example` and `.env.*.example` files may be committed.
 `test/fixtures/quadrantImage.ts` is shared test source and must stay tracked. The `test/` directory is not local-only. Keep the existing `.vscode/extensions.json` exception.
 Run the local-only file guard before committing. It checks tracked paths without reading file contents.
+
+## Commit and push prose
+- Use plain, professional, product-focused wording in public filenames, code comments, app text, documentation, commit messages, and PR descriptions. Describe behavior, changes, and user or maintainer benefits; avoid chat-style wording, personal anecdotes, internal task labels, and unsupported claims.
+- Before committing, inspect the complete staged diff and drafted commit message. Before pushing, inspect every outgoing commit and its message, including previously committed files, plus any accompanying PR text.
+- Check for personal or account details, private notes, conversation excerpts, local filesystem paths, and personal agent or skill workflows. Keep these local; publish only material with a clear user or maintainer purpose. Preserve legitimate project attribution and licensing.
+- Keep technical terms and existing commit conventions accurate. Preserve facts, code, commands, links, and data; do not invent facts or authorship. If wording or publication suitability is unclear, leave the affected material local and ask before publishing.
+- If the push review finds needed fixes, use the normal authorized commit workflow. A push does not change existing commit contents; do not amend commits or rewrite history unless requested.
