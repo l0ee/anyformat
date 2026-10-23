@@ -4,7 +4,9 @@ import {
   TraceResult,
   TraceWorkerTask,
   TraceWorkerResult,
+  OptimizeOptions,
 } from '../engine/types';
+import { optimizeSvg } from '../engine/svgOptimizer';
 import { traceMonochromeFromImageData } from '../engine/monochromeTracer';
 import { traceColorFromImageData } from '../engine/colorTracer';
 import { restoreTraceDimensions } from './traceWorkerUtils';
@@ -355,16 +357,18 @@ export class TraceWorkerClient {
   public async traceColor(
     fileOrData: File | ImageData,
     options: ColorTracerOptions = {},
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    optimization?: OptimizeOptions,
   ): Promise<TraceResult> {
-    return this.trace(fileOrData, 'color', options, signal);
+    return this.trace(fileOrData, 'color', options, signal, optimization);
   }
 
   private async trace(
     fileOrData: File | ImageData,
     type: TraceWorkerTask['type'],
     options: MonochromeOptions | ColorTracerOptions,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    optimization?: OptimizeOptions,
   ): Promise<TraceResult> {
     if (signal?.aborted) {
       throw signal.reason || this.createAbortError();
@@ -406,7 +410,8 @@ export class TraceWorkerClient {
       const res = type === 'monochrome'
         ? traceMonochromeFromImageData(imageData, options as MonochromeOptions)
         : await traceColorFromImageData(imageData, options as ColorTracerOptions);
-      return restoreTraceDimensions(res, origWidth, origHeight);
+      const result = restoreTraceDimensions(res, origWidth, origHeight);
+      return optimization ? { ...result, svg: optimizeSvg(result.svg, optimization).svg } : result;
     };
 
     if (signal?.aborted) throw signal.reason || this.createAbortError();
@@ -430,6 +435,7 @@ export class TraceWorkerClient {
         options,
         origWidth,
         origHeight,
+        optimization,
       };
 
       const pendingTask: PendingTask = {

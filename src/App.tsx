@@ -33,6 +33,7 @@ import {
   VECTOR_STUDIO_INPUT_FORMATS,
 } from './engine/universal/types';
 import { getPdfPageCount } from './engine/pdfConverter';
+import { pngPdfWorkerClient } from './workers/pngPdfWorkerClient';
 import { assertRasterDecodeBudget } from './utils/imageDecodeLimits';
 import { getImageExportErrors } from './engine/universal/imageTransform';
 import { resetUniversalResult } from './utils/universalResultUtils';
@@ -197,6 +198,7 @@ export const App: React.FC = () => {
     singleAbortControllerRef.current?.abort();
     batchAbortControllerRef.current?.abort();
     universalAbortControllerRef.current?.abort();
+    pngPdfWorkerClient.dispose();
     if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
     batchItemsRef.current.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
     universalItemsRef.current.forEach((item) => {
@@ -854,6 +856,8 @@ export const App: React.FC = () => {
   };
 
   const handleClearUniversalQueue = () => {
+    universalAbortControllerRef.current?.abort();
+    pngPdfWorkerClient.dispose();
     intakeVersionsRef.current.universal++;
     universalItems.forEach((item) => {
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);

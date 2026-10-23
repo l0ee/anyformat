@@ -10,12 +10,8 @@ vi.mock('../pdfConverter', () => ({
 
 vi.mock('../../workers/traceWorkerClient', () => ({
   traceWorkerClient: {
-    traceColor: async () => ({ svg: '<svg></svg>' }),
+    traceColor: vi.fn(async () => ({ svg: '<svg></svg>' })),
   },
-}));
-
-vi.mock('../svgOptimizer', () => ({
-  optimizeSvg: () => ({ svg: '<svg></svg>' }),
 }));
 
 vi.mock('../svgRasterizer', () => ({
@@ -28,6 +24,7 @@ import {
   convertPdfToSvg,
   convertSvgToPdf,
 } from '../pdfConverter';
+import { traceWorkerClient } from '../../workers/traceWorkerClient';
 
 describe('converterEngine with PDF support', () => {
   beforeEach(() => {
@@ -77,9 +74,20 @@ describe('converterEngine with PDF support', () => {
     const file = new File(['pdf_data'], 'doc.pdf', { type: 'application/pdf' });
     const result = await convertUniversalFile(file, 'png');
 
-    expect(convertPdfToImage).toHaveBeenCalledWith(file, 'png', 1);
+    expect(convertPdfToImage).toHaveBeenCalledWith(file, 'png', 1, undefined);
     expect(result.mimeType).toBe('image/png');
     expect(result.filename).toBe('doc.png');
+  });
+
+  it('requests SVG cleanup in the tracing worker with unchanged tracing settings', async () => {
+    const file = new File(['png'], 'image.png', { type: 'image/png' });
+    const controller = new AbortController();
+    const result = await convertUniversalFile(file, 'svg', undefined, { signal: controller.signal });
+    expect(traceWorkerClient.traceColor).toHaveBeenCalledExactlyOnceWith(file, {
+      numberOfColors: 8, quantization: 'kmeans', turdSize: 2, alphaMax: 1,
+      blurRadius: 0, maxResolution: 1024,
+    }, controller.signal, { precision: 2, removeComments: true, removeMetadata: true, minify: false });
+    expect(await result.blob.text()).toBe('<svg></svg>');
   });
 
   it('dispatches PDF source conversion to SVG (pdf -> svg)', async () => {
@@ -95,7 +103,7 @@ describe('converterEngine with PDF support', () => {
     const file = new File(['pdf_data'], 'doc.pdf', { type: 'application/pdf' });
     const result = await convertUniversalFile(file, 'png', undefined, { pageNumber: 3 });
 
-    expect(convertPdfToImage).toHaveBeenCalledWith(file, 'png', 3);
+    expect(convertPdfToImage).toHaveBeenCalledWith(file, 'png', 3, undefined);
     expect(result.mimeType).toBe('image/png');
     expect(result.filename).toBe('doc_p3.png');
   });
@@ -104,7 +112,7 @@ describe('converterEngine with PDF support', () => {
     const file = new File(['png_data'], 'image.png', { type: 'image/png' });
     const result = await convertUniversalFile(file, 'pdf');
 
-    expect(convertImageToPdf).toHaveBeenCalledWith(file);
+    expect(convertImageToPdf).toHaveBeenCalledWith(file, { signal: undefined, onStage: expect.any(Function) });
     expect(result.mimeType).toBe('application/pdf');
     expect(result.filename).toBe('image.pdf');
   });
@@ -113,7 +121,7 @@ describe('converterEngine with PDF support', () => {
     const file = new File(['<svg></svg>'], 'vector.svg', { type: 'image/svg+xml' });
     const result = await convertUniversalFile(file, 'pdf');
 
-    expect(convertSvgToPdf).toHaveBeenCalledWith('<svg></svg>');
+    expect(convertSvgToPdf).toHaveBeenCalledWith('<svg></svg>', { signal: undefined, onStage: expect.any(Function) });
     expect(result.mimeType).toBe('application/pdf');
     expect(result.filename).toBe('vector.pdf');
   });
@@ -248,6 +256,7 @@ describe('converterEngine with PDF support', () => {
     vi.mocked(convertImageToPdf).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     const stages: string[] = [];
     const request = convertUniversalFile(new File(['data'], 'photo.png'), 'pdf', undefined, { signal: controller.signal, onStage: (stage) => stages.push(stage) });
+    expect(convertImageToPdf).toHaveBeenCalledWith(expect.any(File), { signal: controller.signal, onStage: expect.any(Function) });
     controller.abort();
     const rejection = expect(request).rejects.toMatchObject({ name: 'AbortError' });
     finish(new Blob(['late'], { type: 'application/pdf' }));

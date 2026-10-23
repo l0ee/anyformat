@@ -1,5 +1,4 @@
 import { traceWorkerClient } from '../../workers/traceWorkerClient';
-import { optimizeSvg } from '../svgOptimizer';
 import { rasterizeSvgToBlob } from '../svgRasterizer';
 import { convertImageToPdf, convertPdfToImage, convertPdfToSvg, convertSvgToPdf } from '../pdfConverter';
 import { ConversionOptions, ConversionStage, ImageExportOptions, ImageOutputMetadata, getFileExtension, isSupportedConversion, SUPPORTED_FORMATS } from './types';
@@ -46,9 +45,9 @@ export async function convertUniversalFile(
     if (sourceExt === 'svg' || file.type === 'image/svg+xml') {
       const svgText = await file.text();
       signal?.throwIfAborted();
-      blob = await convertSvgToPdf(svgText);
+      blob = await convertSvgToPdf(svgText, { signal, onStage: stage });
     } else {
-      blob = await convertImageToPdf(file);
+      blob = await convertImageToPdf(file, { signal, onStage: stage });
     }
     stage('Preparing download…');
     onProgress?.(100);
@@ -67,7 +66,7 @@ export async function convertUniversalFile(
       blob = await convertPdfToSvg(file, pageNum, { signal, onStage: stage });
       mimeType = 'image/svg+xml';
     } else {
-      blob = await convertPdfToImage(file, targetLower, pageNum);
+      blob = await convertPdfToImage(file, targetLower, pageNum, signal);
       mimeType = targetLower === 'jpg' || targetLower === 'jpeg' ? 'image/jpeg' : `image/${targetLower}`;
     }
 
@@ -100,16 +99,15 @@ export async function convertUniversalFile(
       alphaMax: 1.0,
       blurRadius: 0,
       maxResolution: 1024,
-    }, signal);
-    stage('Preparing download…');
-    onProgress?.(80);
-    const optResult = optimizeSvg(traceResult.svg, {
+    }, signal, {
       precision: 2,
       removeComments: true,
       removeMetadata: true,
       minify: false,
     });
-    const blob = new Blob([optResult.svg], { type: 'image/svg+xml' });
+    stage('Preparing download…');
+    onProgress?.(80);
+    const blob = new Blob([traceResult.svg], { type: 'image/svg+xml' });
     onProgress?.(100);
     return { blob, mimeType: 'image/svg+xml', filename: `${baseName}.svg` };
   }

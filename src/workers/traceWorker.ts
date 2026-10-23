@@ -1,6 +1,7 @@
 import { traceMonochromeFromImageData } from '../engine/monochromeTracer';
 import { traceColorFromImageData } from '../engine/colorTracer';
 import { restoreTraceDimensions } from './traceWorkerUtils';
+import { optimizeSvg } from '../engine/svgOptimizer';
 import { TraceWorkerTask, TraceWorkerResult, TraceResult, MonochromeOptions, ColorTracerOptions } from '../engine/types';
 
 const ctx: Worker = self as unknown as Worker;
@@ -19,6 +20,10 @@ ctx.onmessage = (e: MessageEvent<TraceWorkerTask>) => {
       }
     } else {
       result = traceColorFromImageData(imageData, options as ColorTracerOptions, origWidth, origHeight);
+    }
+
+    if (task.optimization) {
+      result = { ...result, svg: optimizeSvg(result.svg, task.optimization).svg };
     }
 
     const response: TraceWorkerResult = {

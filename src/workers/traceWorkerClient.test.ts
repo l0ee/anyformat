@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TraceWorkerResult, TraceWorkerTask, TraceResult } from '../engine/types';
 import { TraceWorkerClient } from './traceWorkerClient';
+import { optimizeSvg } from '../engine/svgOptimizer';
 
 type WorkerStub = {
   postMessage: ReturnType<typeof vi.fn>;
@@ -168,6 +169,40 @@ describe('TraceWorkerClient', () => {
       sendResult(worker, { id: firstTask(worker).id, status: 'success', result: createResult() });
     });
     await expect(Promise.all(requests)).resolves.toHaveLength(2);
+    client.terminate();
+  });
+
+  it('sends optional cleanup settings and returns the worker output without reprocessing', async () => {
+    const client = new TraceWorkerClient();
+    const [worker] = configureWorkers(client, [createWorker()]);
+    const optimization = { precision: 2, minify: false };
+    const request = client.traceColor(createImageData(), {}, undefined, optimization);
+    expect(firstTask(worker).optimization).toEqual(optimization);
+    const result = createResult();
+    sendResult(worker, { id: firstTask(worker).id, status: 'success', result });
+    await expect(request).resolves.toBe(result);
+    client.terminate();
+  });
+
+  it.each(['unsupported', 'post failure', 'worker error'])('preserves cleanup in the %s fallback', async (mode) => {
+    const client = new TraceWorkerClient();
+    const input = createImageData();
+    for (let i = 0; i < input.data.length; i += 4) {
+      input.data[i] = 255;
+      input.data[i + 3] = 255;
+    }
+    const raw = await client.traceColor(input);
+    if (mode !== 'unsupported') {
+      const [worker] = configureWorkers(client, [createWorker()]);
+      if (mode === 'post failure') worker.postMessage.mockImplementation(() => { throw new Error('post failed'); });
+    }
+    const optimization = { precision: 2, minify: false };
+    const request = client.traceColor(input, {}, undefined, optimization);
+    if (mode === 'worker error') {
+      const item = (client as unknown as ClientInternals).workers[0];
+      sendResult(item.worker as unknown as WorkerStub, { id: item.activeRequestId!, status: 'error' });
+    }
+    await expect(request).resolves.toEqual({ ...raw, svg: optimizeSvg(raw.svg, optimization).svg });
     client.terminate();
   });
 

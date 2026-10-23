@@ -72,6 +72,7 @@ export interface TraceWorkerTask {
   options?: MonochromeOptions | ColorTracerOptions;
   origWidth?: number;
   origHeight?: number;
+  optimization?: OptimizeOptions;
 }
 
 export interface TraceWorkerResult {
