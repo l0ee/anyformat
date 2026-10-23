@@ -4,6 +4,7 @@ import type { ConversionOptions, ConversionStage } from './universal/types';
 import { assertImageDecodeDimensions, assertRasterDecodeBudget } from '../utils/imageDecodeLimits';
 import { setPdfMetadata } from './pdfMetadata';
 import { pngPdfWorkerClient } from '../workers/pngPdfWorkerClient';
+import { readJpegOrientation } from './jpegOrientation';
 
 import {
   MAX_CANVAS_EDGE,
@@ -219,7 +220,7 @@ export async function convertImageToPdf(
     options.signal?.throwIfAborted();
     return pngPdfWorkerClient.convert(pngBlob, options);
   }
-  const { PDFDocument } = await import('pdf-lib');
+  const { PDFDocument, concatTransformationMatrix, pushGraphicsState, popGraphicsState } = await import('pdf-lib');
   const pdfDoc = await PDFDocument.create();
   setPdfMetadata(pdfDoc);
 
@@ -229,13 +230,30 @@ export async function convertImageToPdf(
 
   assertCanvasDimensionsWithinBudget(image.width, image.height, 'Image for PDF');
 
-  const page = pdfDoc.addPage([image.width, image.height]);
+  const orientation = readJpegOrientation(arrayBuffer);
+  const { width, height } = image;
+  const page = pdfDoc.addPage(orientation >= 5 ? [height, width] : [width, height]);
+  if (orientation !== 1) {
+    // EXIF's top-left transforms expressed in PDF's bottom-left coordinates.
+    const transforms = {
+      2: [-1, 0, 0, 1, width, 0],
+      3: [-1, 0, 0, -1, width, height],
+      4: [1, 0, 0, -1, 0, height],
+      5: [0, -1, -1, 0, height, width],
+      6: [0, -1, 1, 0, 0, width],
+      7: [0, 1, 1, 0, 0, 0],
+      8: [0, 1, -1, 0, height, 0],
+    } as const;
+    const [a, b, c, d, e, f] = transforms[orientation];
+    page.pushOperators(pushGraphicsState(), concatTransformationMatrix(a, b, c, d, e, f));
+  }
   page.drawImage(image, {
     x: 0,
     y: 0,
     width: image.width,
     height: image.height,
   });
+  if (orientation !== 1) page.pushOperators(popGraphicsState());
 
   const pdfBytes = await pdfDoc.save();
   return new Blob([pdfBytes.buffer as ArrayBuffer], { type: 'application/pdf' });
