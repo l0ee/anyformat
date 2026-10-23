@@ -97,7 +97,7 @@ function resolveSvgDimensions(svgString: string): SvgDimensions {
     throw new Error('SVG dimensions must be positive and finite.');
   }
 
-  return { width: Math.round(width), height: Math.round(height) };
+  return { width, height };
 }
 
 export async function rasterizeSvgToBlob(
@@ -172,18 +172,18 @@ export async function svgToCanvas(
     targetHeight = options.height;
   } else if (options.width !== undefined) {
     targetWidth = options.width;
-    targetHeight = Math.round(options.width / (dimensions.width / dimensions.height));
+    targetHeight = options.width / (dimensions.width / dimensions.height);
   } else if (options.height !== undefined) {
     targetHeight = options.height;
-    targetWidth = Math.round(options.height * (dimensions.width / dimensions.height));
+    targetWidth = options.height * (dimensions.width / dimensions.height);
   } else {
     targetWidth = dimensions.width;
     targetHeight = dimensions.height;
   }
 
   const scale = options.scale ?? 1;
-  targetWidth = Math.round(targetWidth * scale);
-  targetHeight = Math.round(targetHeight * scale);
+  targetWidth = Math.max(1, Math.round(targetWidth * scale));
+  targetHeight = Math.max(1, Math.round(targetHeight * scale));
 
   // Clamp output to both canvas edge limit and pixel budget
   if (
@@ -199,8 +199,9 @@ export async function svgToCanvas(
       w *= scalePixel;
       h *= scalePixel;
     }
-    targetWidth = Math.max(1, Math.round(w));
-    targetHeight = Math.max(1, Math.round(h));
+    // Round down so integer allocation cannot exceed the scaled pixel budget.
+    targetWidth = Math.max(1, Math.floor(w));
+    targetHeight = Math.max(1, Math.floor(h));
     if (targetWidth > MAX_CANVAS_EDGE) targetWidth = MAX_CANVAS_EDGE;
     if (targetHeight > MAX_CANVAS_EDGE) targetHeight = MAX_CANVAS_EDGE;
   }

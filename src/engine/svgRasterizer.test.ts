@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rasterizeSvgToBlob, rasterizeSvgToDataUrl, svgToCanvas } from './svgRasterizer';
+import { MAX_CANVAS_EDGE, MAX_CANVAS_PIXELS } from './canvasLimits';
 
 interface RasterizerMocks {
   canvas: HTMLCanvasElement;
@@ -166,6 +167,48 @@ describe('SVG data URL export cleanup', () => {
 });
 
 describe('svgToCanvas sizing', () => {
+  it('keeps subpixel source dimensions usable and preserves their ratio for explicit sizing', async () => {
+    const { canvas } = installRasterizerMocks({ width: '0.2', height: '0.4' });
+
+    await svgToCanvas('<svg />');
+    expect(canvas.width).toBe(1);
+    expect(canvas.height).toBe(1);
+
+    await svgToCanvas('<svg />', { width: 100 });
+    expect(canvas.width).toBe(100);
+    expect(canvas.height).toBe(200);
+  });
+
+  it.each([
+    { scale: 0.001 },
+    { width: 0.2, height: 0.4 },
+    { width: 0.2 },
+    { height: 0.2 },
+  ])('allocates at least one pixel per edge for positive output options %j', async (options) => {
+    const { canvas } = installRasterizerMocks({ width: '100', height: '50' });
+
+    await svgToCanvas('<svg />', options);
+
+    expect(canvas.width).toBe(1);
+    expect(canvas.height).toBe(1);
+  });
+
+  it.each([
+    ['4097', '8192'],
+    ['8192', '4097'],
+  ])('keeps rounded %s by %s output within the pixel budget', async (width, height) => {
+    const { canvas } = installRasterizerMocks({ width, height });
+
+    await svgToCanvas('<svg />');
+
+    expect(canvas.width).toBeGreaterThanOrEqual(1);
+    expect(canvas.height).toBeGreaterThanOrEqual(1);
+    expect(canvas.width).toBeLessThanOrEqual(MAX_CANVAS_EDGE);
+    expect(canvas.height).toBeLessThanOrEqual(MAX_CANVAS_EDGE);
+    expect(canvas.width * canvas.height).toBeLessThanOrEqual(MAX_CANVAS_PIXELS);
+    expect(canvas.width / canvas.height).toBeCloseTo(Number(width) / Number(height), 3);
+  });
+
   it('uses dimensions from the root SVG element, not child geometry', async () => {
     const { canvas } = installRasterizerMocks({ width: '320', height: '160', viewBox: '0 0 320 160' });
     const source = '<svg width="320" height="160"><rect width="8" height="900" /></svg>';
