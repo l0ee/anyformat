@@ -302,6 +302,7 @@
   .workspace-footer { margin-inline: 16px; }
   .app-main ul[aria-describedby] { max-height: none; overflow: visible; }
   .app-main section > div:last-child[class*='border-t'] { position: sticky; bottom: 0; z-index: 30; background: var(--app-surface); padding: 12px 12px calc(12px + env(safe-area-inset-bottom)); border: 1px solid var(--app-border); border-radius: 12px; }
+  .app-main section.conversion-queue > div:last-child { position: static; }
 }
 
 @media (prefers-reduced-motion: reduce) {

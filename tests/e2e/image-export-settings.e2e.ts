@@ -1,4 +1,4 @@
-import { expect, Page, test } from '@playwright/test';
+import { expect, Locator, Page, test } from '@playwright/test';
 
 async function createImage(page: Page, name = 'resize.png') {
   const data = await page.evaluate(() => {
@@ -8,6 +8,65 @@ async function createImage(page: Page, name = 'resize.png') {
     return canvas.toDataURL().split(',')[1];
   });
   return { name, mimeType: 'image/png', buffer: Buffer.from(data, 'base64') };
+}
+
+async function tabTo(page: Page, target: Locator) {
+  for (let count = 0; count < 60; count++) {
+    if (await target.evaluate((element) => element === document.activeElement)) return;
+    await page.keyboard.press('Tab');
+  }
+  await expect(target).toBeFocused();
+}
+
+async function expectKeyboardFocusUnobscured(target: Locator) {
+  await expect(target).toBeFocused();
+  await expect.poll(() => target.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const uncovered = [0.15, 0.5, 0.85].every((x) => [0.15, 0.5, 0.85].every((y) => {
+      const pointX = rect.left + rect.width * x;
+      const pointY = rect.top + rect.height * y;
+      // Native focus scrolling may clip an edge; off-screen points cannot be occluded.
+      if (pointX < 0 || pointX >= innerWidth || pointY < 0 || pointY >= innerHeight) return true;
+      const hit = document.elementFromPoint(pointX, pointY);
+      return hit === element || element.contains(hit);
+    }));
+    return {
+      focusVisible: element.matches(':focus-visible'),
+      centerInViewport: centerX >= 0 && centerX < innerWidth && centerY >= 0 && centerY < innerHeight,
+      uncovered,
+    };
+  })).toEqual({ focusVisible: true, centerInViewport: true, uncovered: true });
+}
+
+for (const viewport of [{ width: 390, height: 844 }, { width: 640, height: 512 }, { width: 320, height: 256 }]) {
+  test(`keeps native keyboard focus unobscured at ${viewport.width}×${viewport.height} reflow viewport`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.goto('/');
+    await page.locator('input[type="file"]').setInputFiles([
+      await createImage(page, 'first.png'), await createImage(page, 'second.png'),
+    ]);
+    await page.getByLabel('Convert all to', { exact: true }).selectOption('webp');
+    await expect(page.getByRole('status', { name: 'Format conversion status' })).toContainText('2 ready · 0 processing · 0 completed · 0 failed');
+    await expect(page.locator('.app-toast')).toHaveCount(0);
+
+    const first = page.locator('.queue-row').first();
+    await tabTo(page, first.locator('.image-export-settings > summary'));
+    await page.keyboard.press('Space');
+    await expect(first.locator('.image-export-settings')).toHaveAttribute('open', '');
+    await expect(first.getByLabel('Width (px)', { exact: true })).toBeVisible();
+    await tabTo(page, first.getByLabel('Width (px)', { exact: true }));
+    await expectKeyboardFocusUnobscured(first.getByLabel('Width (px)', { exact: true }));
+    await tabTo(page, first.getByLabel('Keep aspect ratio (fit within dimensions)', { exact: true }));
+    await expectKeyboardFocusUnobscured(first.getByLabel('Keep aspect ratio (fit within dimensions)', { exact: true }));
+    await tabTo(page, first.getByRole('button', { name: 'Apply to compatible files', exact: true }));
+    await expectKeyboardFocusUnobscured(first.getByRole('button', { name: 'Apply to compatible files', exact: true }));
+    const convert = page.getByRole('button', { name: 'Convert all files', exact: true });
+    await tabTo(page, convert);
+    await expect(convert).toBeEnabled();
+    await expectKeyboardFocusUnobscured(convert);
+  });
 }
 
 test('resizes same-format images and invalidates output when settings change', async ({ page }) => {
