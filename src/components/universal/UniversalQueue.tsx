@@ -1,3 +1,7 @@
+import { formatFileSize } from '../../utils/formatFileSize';
+import type { PdfExport } from '../../hooks/usePdfExport';
+import { PdfTools } from './PdfTools';
+import { BatchNames } from './BatchNames';
 import React, { useId, useState, useEffect, useRef, useMemo } from 'react';
 import { getCommonExportTargets, ImageExportOptions, supportsImageExportSettings, SUPPORTED_FORMATS, UniversalTaskItem } from '../../engine/universal/types';
 import { ImageExportSettings } from './ImageExportSettings';
@@ -98,7 +102,9 @@ const PdfSourcePagePreview: React.FC<{
 };
 
 interface UniversalQueueProps {
-  onImageOptionsChange?: (id: string, options: ImageExportOptions, applyAll?: boolean) => void;
+  pdfExport: PdfExport;
+  onRename?: (prefix: string) => void;
+  onImageOptionsChange?: (id: string, options: ImageExportOptions, applyAll?: boolean, target?: string) => void;
   items: UniversalTaskItem[];
   onTargetFormatChange: (id: string, targetExt: string) => void;
   onApplyAllTargetFormat: (targetExt: string) => void;
@@ -107,6 +113,7 @@ interface UniversalQueueProps {
   onStartConversion: () => void;
   onDownloadItem: (id: string) => void;
   onExportZip: () => void;
+  isExportingZip?: boolean;
   onOpenInStudio?: (item: UniversalTaskItem) => void;
   onPageNumberChange?: (id: string, pageNumber: number) => void;
   onClearCompleted?: () => void;
@@ -117,6 +124,8 @@ interface UniversalQueueProps {
 }
 
 export const UniversalQueue: React.FC<UniversalQueueProps> = ({
+  pdfExport,
+  onRename,
   onImageOptionsChange,
   items,
   onTargetFormatChange,
@@ -126,6 +135,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
   onStartConversion,
   onDownloadItem,
   onExportZip,
+  isExportingZip = false,
   onOpenInStudio,
   onPageNumberChange,
   onClearCompleted,
@@ -149,6 +159,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
     && Object.keys(getImageExportErrors(item.imageOptions)).length > 0
   ).length;
 
+  const queueLocked = isProcessing || pdfExport.busy;
   const isSingle = items.length === 1;
   const filteredItems = useMemo(
     () => filterUniversalTasks(items, filterOpts),
@@ -207,7 +218,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
             {isSingle ? (
               items[0].status === 'completed' ? (
                 <>
-                  <span>Conversion complete · File ready for download{items[0].resultSize ? ` (${(items[0].resultSize / 1024).toFixed(1)} KB)` : ''}</span>
+                  <span>Conversion complete · File ready for download{items[0].resultSize ? ` (${formatFileSize(items[0].resultSize)})` : ''}</span>
                   <span className="sr-only"> · 1 completed of 1</span>
                 </>
               ) : items[0].status === 'error' ? (
@@ -222,7 +233,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
             )}
             {batchMetrics.percentageReduction > 0 && (
               <span className="ml-1.5 font-semibold text-emerald-600 dark:text-emerald-400">
-                · Saved {(Math.abs(batchMetrics.netByteDifference) / 1024).toFixed(1)} KB (-{batchMetrics.percentageReduction}%)
+                · Saved {formatFileSize(Math.abs(batchMetrics.netByteDifference))} (-{batchMetrics.percentageReduction}%)
               </span>
             )}
           </p>
@@ -236,7 +247,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                 id={globalTargetId}
                 onChange={(event) => event.target.value && onApplyAllTargetFormat(event.target.value)}
                 value={commonTargets.includes(sharedTarget) ? sharedTarget : ''}
-                disabled={isProcessing || commonTargets.length === 0 || completedCount > 0}
+                disabled={queueLocked || commonTargets.length === 0 || completedCount > 0}
                 aria-describedby={globalTargetHelp ? `${globalTargetId}-help` : undefined}
                 className="min-h-11 rounded-xl border border-stone-300/80 bg-stone-50/90 px-3 py-2 text-sm font-bold text-pink-700 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-pink-300"
               >
@@ -251,7 +262,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
               <button
                 type="button"
                 onClick={onRetryFailed}
-                disabled={isProcessing || invalidSettingsCount > 0}
+                disabled={queueLocked || invalidSettingsCount > 0}
                 aria-label="Retry failed conversions in the format conversion queue"
                 className="min-h-11 inline-flex items-center gap-1.5 rounded-xl border border-rose-300/80 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700 transition-colors hover:bg-rose-100 disabled:opacity-50 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
               >
@@ -269,7 +280,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
             <button
               type="button"
               onClick={onClearCompleted}
-              disabled={isProcessing}
+              disabled={queueLocked}
               className="min-h-11 rounded-xl px-3.5 py-2 text-xs font-semibold text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               Clear completed ({completedCount})
@@ -278,7 +289,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
           <button
             type="button"
             onClick={onClearQueue}
-            disabled={isProcessing}
+            disabled={queueLocked}
             aria-label="Clear all files from the format conversion queue"
             className="min-h-11 rounded-xl px-4 py-2 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-100/60 disabled:opacity-50 dark:text-rose-300 dark:hover:bg-rose-950/40"
           >
@@ -287,6 +298,9 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
         </div>
       </div>
 
+      {onRename && (!isSingle || items[0]?.outputStem) && <BatchNames disabled={queueLocked || isExportingZip} onRename={onRename} />}
+      <PdfTools items={items} pdfExport={pdfExport} />
+      {hasQueueFilters(filterOpts) && <p className="text-xs">Filters only change the view. Batch actions include hidden files.</p>}
       {isProcessing && <WorkflowProgress finished={completedCount + errorCount} completed={completedCount} total={items.length} stage={items.find((item) => item.status === 'processing')?.stage} stopping={isStopping} onStop={onStop} />}
 
       {(items.length > 2 || hasQueueFilters(filterOpts)) && (
@@ -306,6 +320,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
             const pageHelpId = `page-help-${item.id}`;
             const previewId = `universal-preview-${item.id}`;
             const expanded = expandedId === item.id;
+            const resultFilename = item.resultFilename || `${item.name.replace(/\.[^/.]+$/, '')}.${item.targetExt}`;
             return (
               <li key={item.id} data-expanded={expanded} className="queue-row hover-surface rounded-2xl border border-stone-200/90 bg-[#fdfbf9]/90 p-3 shadow-sm dark:border-slate-700/60 dark:bg-slate-800/60">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -319,15 +334,17 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                     )}
                     <div className="min-w-0">
                       <h4 title={item.name} className="truncate text-sm font-bold text-stone-900 dark:text-white">{item.name}</h4>
+                      {item.normalizedSize && <p className="text-xs">Reduced to {item.normalizedSize.width} × {item.normalizedSize.height} px for browser limits.</p>}
+                      {item.outputStem && <p className="truncate text-xs">→ {item.outputStem}.{item.targetExt}</p>}
                       <p className="break-words text-xs tabular-nums text-stone-600 dark:text-slate-400">
-                        {(item.file.size / 1024).toFixed(1)} KB · {spec.label}
+                        {formatFileSize(item.sourceBytes ?? item.file.size)} · {spec.label}
                         {item.resultSize !== undefined && (
                           <>
                             {' · Converted: '}
-                            {(item.resultSize / 1024).toFixed(1)} KB
-                            {item.file.size > 0 && (() => {
-                              const delta = item.resultSize! - item.file.size;
-                              const pct = Math.round((delta / item.file.size) * 100);
+                            {formatFileSize(item.resultSize)}
+                            {(item.sourceBytes ?? item.file.size) > 0 && (() => {
+                              const delta = item.resultSize! - (item.sourceBytes ?? item.file.size);
+                              const pct = Math.round((delta / (item.sourceBytes ?? item.file.size)) * 100);
                               const isReduced = delta < 0;
                               return (
                                 <span
@@ -367,7 +384,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                             min={1}
                             max={item.pageCount || 1}
                             value={item.pageNumber || 1}
-                            disabled={isProcessing || item.status === 'completed' || item.pageCount === undefined}
+                            disabled={queueLocked || item.status === 'completed' || item.pageCount === undefined}
                             aria-describedby={pageHelpId}
                             onChange={(e) => {
                               const val = Number(e.target.value);
@@ -404,7 +421,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                         aria-describedby={item.sourceExt === 'pdf' && item.targetExt === 'svg' ? `${targetId}-note` : undefined}
                         value={item.targetExt}
                         onChange={(event) => onTargetFormatChange(item.id, event.target.value)}
-                        disabled={isProcessing || item.status === 'completed'}
+                        disabled={queueLocked || item.status === 'completed'}
                         className="min-h-11 rounded-xl border border-stone-300/80 bg-white/90 px-3 py-2 text-sm font-bold text-rose-700 transition focus:border-rose-500 focus:outline-hidden dark:border-slate-700 dark:bg-slate-900 dark:text-rose-300"
                       >
                         {spec.canExportTo.map((target) => (
@@ -415,11 +432,6 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
 
                     {item.status === 'completed' && item.imageOutput && (
                       <p className="basis-full text-xs">Output: {item.imageOutput.width} × {item.imageOutput.height} px{item.imageOutput.limited ? ' · Reduced to fit browser canvas limits' : ''}</p>
-                    )}
-                    {onImageOptionsChange && supportsImageExportSettings(item.sourceExt, item.targetExt) && (
-                      <ImageExportSettings value={item.imageOptions ?? {}} targetExt={item.targetExt} disabled={isProcessing}
-                        onChange={(options) => onImageOptionsChange(item.id, options)}
-                        onApplyAll={() => onImageOptionsChange(item.id, item.imageOptions ?? {}, true)} />
                     )}
 
                     {item.sourceExt === 'pdf' && item.targetExt === 'svg' && (
@@ -476,7 +488,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                           </button>
                         )}
                         <FileResultActions blob={item.resultBlob}
-                          filename={item.resultFilename || `${item.name.replace(/\.[^/.]+$/, '')}.${item.targetExt}`}
+                          filename={resultFilename}
                           onDownload={() => onDownloadItem(item.id)} />
                       </div>
                     )}
@@ -503,7 +515,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                     <button
                       type="button"
                       onClick={() => onRemoveItem(item.id)}
-                      disabled={isProcessing}
+                      disabled={queueLocked}
                       aria-label={`Remove ${item.name} from conversion queue`}
                       className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-xl p-2 text-stone-500 transition-colors hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50 dark:hover:bg-rose-950/40 dark:hover:text-rose-300"
                     >
@@ -512,6 +524,11 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                   </div>
                 </div>
 
+                {onImageOptionsChange && supportsImageExportSettings(item.sourceExt, item.targetExt) && (
+                  <ImageExportSettings item={item} value={item.imageOptions ?? {}} targetExt={item.targetExt} disabled={queueLocked}
+                    onChange={(options, target) => onImageOptionsChange(item.id, options, false, target)}
+                    onApplyAll={() => onImageOptionsChange(item.id, item.imageOptions ?? {}, true)} />
+                )}
                 {expanded && (
                   <div id={previewId} className="mt-3 grid grid-cols-1 gap-3 border-t border-stone-200/80 pt-3 sm:grid-cols-2 dark:border-slate-700">
                     {item.previewUrl && (
@@ -535,15 +552,15 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                                 href={item.resultUrl}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                aria-label={`open ${item.name.replace(/\.[^/.]+$/, '')}.pdf in a new tab`}
+                                aria-label={`open ${resultFilename} in a new tab`}
                                 className="text-rose-600 hover:underline dark:text-rose-400"
                               >
                                 Open in new tab
                               </a>
                               <a
                                 href={item.resultUrl}
-                                download={`${item.name.replace(/\.[^/.]+$/, '')}.pdf`}
-                                aria-label={`download ${item.name.replace(/\.[^/.]+$/, '')}.pdf`}
+                                download={resultFilename}
+                                aria-label={`download ${resultFilename}`}
                                 className="text-rose-600 hover:underline dark:text-rose-400"
                               >
                                 Download
@@ -584,6 +601,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                 <button
                   type="button"
                   onClick={onClearQueue}
+                  disabled={queueLocked}
                   className="min-h-12 rounded-full border border-stone-300 bg-white/80 px-5 py-2.5 text-xs font-bold text-stone-700 transition-colors hover:bg-stone-100 dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:hover:bg-slate-700"
                 >
                   Convert another file
@@ -616,7 +634,7 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
               <button
                 type="button"
                 onClick={items[0].status === 'error' && onRetryFailed ? onRetryFailed : onStartConversion}
-                disabled={isProcessing || invalidSettingsCount > 0}
+                disabled={queueLocked || invalidSettingsCount > 0}
                 aria-describedby={invalidSettingsCount > 0 ? validationHelpId : undefined}
                 aria-label={isProcessing ? 'Converting files' : 'Convert all files'}
                 className="min-h-12 inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-rose-600 via-pink-600 to-rose-700 px-7 py-3 text-sm font-bold text-white shadow-lg shadow-pink-500/25 transition-transform hover:scale-[1.02] disabled:opacity-50"
@@ -637,21 +655,24 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
           ) : (
             // BATCH CTA (MULTIPLE FILES)
             <>
-              {completedCount > 0 && (
+              {(completedCount > 0 || isExportingZip) && (
                 <button
                   type="button"
                   onClick={onExportZip}
+                  disabled={isExportingZip || pdfExport.busy}
+                  aria-busy={isExportingZip}
                   aria-describedby={zipHelpId}
                   className="min-h-12 inline-flex items-center gap-2 rounded-full border border-stone-300 bg-[#faf5ef] px-5 py-2.5 text-xs font-bold text-stone-800 transition-colors hover:bg-[#f3ebe1] dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                 >
                   <Download className="h-4 w-4" />
-                  Export ZIP ({completedCount})
+                  {isExportingZip ? 'Preparing ZIP…' : `Export ZIP (${completedCount})`}
                 </button>
               )}
               {completedCount === items.length && items.length > 0 ? (
                 <button
                   type="button"
                   onClick={onClearQueue}
+                  disabled={queueLocked}
                   className="min-h-12 rounded-full border border-stone-300 bg-white/80 px-6 py-2.5 text-xs font-bold text-stone-700 transition-colors hover:bg-stone-100 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                 >
                   Convert more files
@@ -660,9 +681,9 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                 <button
                   type="button"
                   onClick={() => (!hasIdle && errorCount && onRetryFailed ? onRetryFailed() : onStartConversion())}
-                  disabled={isProcessing || !items.length || invalidSettingsCount > 0}
+                  disabled={queueLocked || !items.length || invalidSettingsCount > 0}
                   aria-describedby={invalidSettingsCount > 0 ? validationHelpId : undefined}
-                  aria-label={isProcessing ? 'Converting files' : (!hasIdle && errorCount) ? 'Retry failed files' : 'Convert all files'}
+                  aria-label={isProcessing ? 'Converting files' : (!hasIdle && errorCount) ? 'Retry failed files' : idleCount < items.length ? `Convert remaining (${idleCount})` : 'Convert all files'}
                   className="min-h-12 inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-rose-600 via-pink-600 to-rose-700 px-7 py-3 text-sm font-bold text-white shadow-lg shadow-pink-500/25 transition-transform hover:scale-[1.02] disabled:opacity-50"
                 >
                   {isProcessing ? (
@@ -675,16 +696,16 @@ export const UniversalQueue: React.FC<UniversalQueueProps> = ({
                   ) : (
                     <>
                       <ArrowRight className="h-4 w-4" />
-                      Convert all files ({items.length})
+                      {idleCount < items.length ? 'Convert remaining' : 'Convert all files'} ({idleCount})
                     </>
                   )}
                 </button>
               )}
             </>
           )}
-          {!isSingle && completedCount > 0 && (
-            <p id={zipHelpId} className="basis-full text-xs text-stone-600 dark:text-slate-400">
-              ZIP includes {completedCount} completed file{completedCount === 1 ? '' : 's'} ({completedOutputFormats.join(', ')}) currently in this queue.
+          {(isExportingZip || (!isSingle && completedCount > 0)) && (
+            <p id={zipHelpId} role={isExportingZip ? 'status' : undefined} aria-label="ZIP export status" aria-live="polite" aria-atomic="true" className="basis-full text-xs text-stone-600 dark:text-slate-400">
+              {isExportingZip ? 'Preparing ZIP from the completed files selected when export started. Queue changes will not affect this archive.' : `ZIP includes ${completedCount} completed file${completedCount === 1 ? '' : 's'} (${completedOutputFormats.join(', ')}) currently in this queue.`}
             </p>
           )}
         </div>

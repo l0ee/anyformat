@@ -53,17 +53,22 @@ test('bulk output tracks per-file changes and advanced filters stay optional', a
   await expect(page.getByRole('heading', { name: 'alpha.svg', exact: true })).toBeVisible();
 });
 
-test('loads PDF libraries only when a PDF export is requested', async ({ page }) => {
+test('loads PDF tools in a worker only when a PDF export is requested', async ({ page }) => {
   const requested: string[] = [];
+  const pdfWorkers: string[] = [];
   page.on('request', (request) => requested.push(request.url()));
+  page.on('worker', (worker) => { if (worker.url().includes('pngPdfWorker-')) pdfWorkers.push(worker.url()); });
   await page.reload();
   await page.getByRole('button', { name: 'Convert files', exact: true }).click();
   await expect(page.getByLabel('Browse files for the format conversion queue')).toBeVisible();
   expect(requested.some((url) => /vendor-(pdfjs|pdflib|jszip)-/.test(url))).toBe(false);
+  expect(requested.some((url) => /pngPdfWorker-/.test(url))).toBe(false);
+  expect(pdfWorkers).toHaveLength(0);
 
   await page.locator('input[type="file"]').setInputFiles(file('on-demand.svg'));
   await page.getByLabel('Output for on-demand.svg').selectOption('pdf');
   await page.getByRole('button', { name: 'Convert all files' }).click();
   await expect(page.getByRole('button', { name: 'Download on-demand.pdf', exact: true })).toBeVisible();
-  expect(requested.some((url) => /vendor-pdflib-/.test(url))).toBe(true);
+  expect(pdfWorkers).toHaveLength(1);
+  expect(requested.some((url) => /vendor-pdflib-/.test(url))).toBe(false);
 });

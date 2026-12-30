@@ -1,12 +1,40 @@
 /**
- * Fast, zero-allocation image header dimension parser.
- * Reads only the first 64KB of an image file to determine original dimensions
- * without decoding the full raster bitmap into memory.
+ * Read at most the first 64 KiB for dimension checks without decoding pixels.
  */
 
 export interface ImageDimensions {
   width: number;
   height: number;
+}
+
+// Walk only the HEIF/AVIF property path inside the bounded prefix. A file
+// can describe thumbnails or tiles first, so prefer the largest available
+// extent. Incomplete/unknown layouts still get a post-decode check.
+function readItemExtents(view: DataView): ImageDimensions | null {
+  const path = [0x6d657461, 0x69707270, 0x6970636f, 0x69737065]; // meta, iprp, ipco, ispe
+  let largest: ImageDimensions | null = null;
+  function visit(offset: number, end: number, depth: number) {
+    while (offset + 8 <= end) {
+      const length = view.getUint32(offset);
+      if (length < 8) break;
+      const boxEnd = Math.min(offset + length, end);
+      if (view.getUint32(offset + 4) === path[depth]) {
+        if (depth < path.length - 1) {
+          // meta includes four extra bytes for version and flags.
+          visit(offset + (depth === 0 ? 12 : 8), boxEnd, depth + 1);
+        } else if (offset + 20 <= boxEnd) {
+          const width = view.getUint32(offset + 12);
+          const height = view.getUint32(offset + 16);
+          if (width && height && (!largest || width * height > largest.width * largest.height)) {
+            largest = { width, height };
+          }
+        }
+      }
+      offset += length;
+    }
+  }
+  visit(0, view.byteLength, 0);
+  return largest;
 }
 
 export async function readImageHeaderDimensions(file: Blob): Promise<ImageDimensions | null> {
@@ -17,6 +45,8 @@ export async function readImageHeaderDimensions(file: Blob): Promise<ImageDimens
     const length = buffer.byteLength;
 
     if (length < 10) return null;
+
+    if (view.getUint32(4) === 0x66747970) return readItemExtents(view); // ftyp
 
     // 1. PNG: 8-byte signature, IHDR chunk
     if (

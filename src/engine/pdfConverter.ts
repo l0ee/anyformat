@@ -1,8 +1,11 @@
 import { rasterizeSvgToBlob } from './svgRasterizer';
 import { traceWorkerClient } from '../workers/traceWorkerClient';
-import { optimizeSvg } from './svgOptimizer';
-import type { ConversionStage } from './universal/types';
+import type { ConversionOptions, ConversionStage } from './universal/types';
 import { assertImageDecodeDimensions, assertRasterDecodeBudget } from '../utils/imageDecodeLimits';
+import { setPdfMetadata } from './pdfMetadata';
+import { pngPdfWorkerClient } from '../workers/pngPdfWorkerClient';
+import { readJpegOrientation } from './jpegOrientation';
+import { waitForCallback } from './abortCallback';
 
 import {
   MAX_CANVAS_EDGE,
@@ -51,23 +54,75 @@ export async function getPdfPageCount(file: File): Promise<number> {
 export async function convertPdfToImage(
   file: File,
   targetExt: string,
-  pageNumber: number = 1
+  pageNumber: number = 1,
+  signal?: AbortSignal,
 ): Promise<Blob> {
+  return withPdfRenderer(file, signal, render => render(targetExt, pageNumber));
+}
+
+type RenderPdfPage = (target: string, pageNumber: number) => Promise<Blob>;
+
+/** Share one loading task across a sequential export, including SVG traces. */
+export async function withPdfRenderer<T>(
+  file: File,
+  signal: AbortSignal | undefined,
+  work: (render: RenderPdfPage) => Promise<T>,
+): Promise<T> {
+  signal?.throwIfAborted();
   const [pdfjsLib, arrayBuffer] = await Promise.all([loadPdfRenderer(), file.arrayBuffer()]);
+  signal?.throwIfAborted();
   const loadingTask = pdfjsLib.getDocument({
     data: arrayBuffer,
     wasmUrl: new URL(`${import.meta.env.BASE_URL}pdfjs/wasm/`, window.location.href).href,
     // Native ImageDecoder can silently drop embedded JPEGs in WebKit.
     isImageDecoderSupported: false,
   });
+  let activeRender: { cancel(): void } | undefined;
+  let destruction: Promise<void> | undefined;
+  const destroy = () => destruction ??= loadingTask.destroy().catch(() => {});
+  const onAbort = () => {
+    activeRender?.cancel();
+    void destroy();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
+    signal?.throwIfAborted();
     const pdfDoc = await loadingTask.promise;
+    signal?.throwIfAborted();
+    return await work(async (target, pageNumber) => {
+      signal?.throwIfAborted();
+      if (pageNumber < 1 || pageNumber > pdfDoc.numPages) {
+        throw new Error(`Invalid page number: ${pageNumber}. Document has ${pdfDoc.numPages} pages.`);
+      }
+      const page = await pdfDoc.getPage(pageNumber);
+      let image: Blob;
+      try {
+        signal?.throwIfAborted();
+        image = await renderPageImage(page, target === 'svg' ? 'png' : target, signal, task => { activeRender = task; });
+      } finally {
+        activeRender = undefined;
+        page.cleanup?.();
+      }
+      signal?.throwIfAborted();
+      return target === 'svg' ? tracePdfPage(image, { signal }) : image;
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    await destroy();
+  }
+}
 
-    if (pageNumber < 1 || pageNumber > pdfDoc.numPages) {
-      throw new Error(`Invalid page number: ${pageNumber}. Document has ${pdfDoc.numPages} pages.`);
-    }
-
-    const page = await pdfDoc.getPage(pageNumber);
+async function renderPageImage(
+  page: import('pdfjs-dist').PDFPageProxy,
+  targetExt: string,
+  signal: AbortSignal | undefined,
+  onRender: (task: { cancel(): void }) => void,
+): Promise<Blob> {
+  let canvas: HTMLCanvasElement | undefined;
+  try {
     const baseViewport = page.getViewport({ scale: 1.0 });
 
     if (
@@ -93,9 +148,10 @@ export async function convertPdfToImage(
 
     assertCanvasDimensionsWithinBudget(viewport.width, viewport.height, 'PDF page');
 
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(viewport.width));
     canvas.height = Math.max(1, Math.round(viewport.height));
+    const outputCanvas = canvas;
 
     const ctx = canvas.getContext('2d');
     if (!ctx) {
@@ -108,17 +164,20 @@ export async function convertPdfToImage(
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
 
-    await (page.render as unknown as (params: Record<string, unknown>) => { promise: Promise<void> })({
+    const renderTask = page.render({
       canvasContext: ctx,
       viewport,
       canvas,
-    }).promise;
+    });
+    onRender(renderTask);
+    await renderTask.promise;
+    signal?.throwIfAborted();
 
     const mimeType = lowerTarget === 'jpg' || lowerTarget === 'jpeg' ? 'image/jpeg' : `image/${lowerTarget}`;
     const quality = lowerTarget === 'jpg' || lowerTarget === 'jpeg' || lowerTarget === 'webp' ? 0.92 : undefined;
 
-    return await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
+    const blob = await waitForCallback<Blob>(signal, (resolve, reject) => {
+      outputCanvas.toBlob(
         (blob) => {
           if (blob) {
             if (blob.type !== mimeType) {
@@ -136,8 +195,13 @@ export async function convertPdfToImage(
         quality
       );
     });
+    signal?.throwIfAborted();
+    return blob;
   } finally {
-    await loadingTask.destroy().catch(() => {});
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 }
 
@@ -151,7 +215,14 @@ export async function convertPdfToSvg(
   options?: { signal?: AbortSignal; onStage?: (stage: ConversionStage) => void }
 ): Promise<Blob> {
   options?.signal?.throwIfAborted();
-  const imageBlob = await convertPdfToImage(file, 'png', pageNumber);
+  const imageBlob = await convertPdfToImage(file, 'png', pageNumber, options?.signal);
+  return tracePdfPage(imageBlob, options);
+}
+
+async function tracePdfPage(
+  imageBlob: Blob,
+  options?: Pick<ConversionOptions, 'signal' | 'onStage'>,
+): Promise<Blob> {
   options?.signal?.throwIfAborted();
   options?.onStage?.('Tracing shapes…');
   const imageFile = new File([imageBlob], 'temp_pdf_page.png', { type: 'image/png' });
@@ -163,98 +234,67 @@ export async function convertPdfToSvg(
     alphaMax: 1.0,
     blurRadius: 0,
     maxResolution: 1024,
-  }, options?.signal);
-  options?.signal?.throwIfAborted();
-  options?.onStage?.('Preparing download…');
-
-  const optResult = optimizeSvg(traceResult.svg, {
+  }, options?.signal, {
     precision: 2,
     removeComments: true,
     removeMetadata: true,
     minify: false,
   });
-
-  return new Blob([optResult.svg], { type: 'image/svg+xml' });
-}
-
-function assertPngSafeToDecode(buffer: ArrayBuffer): void {
-  const view = new DataView(buffer);
-  const invalidPng = () => new Error('Invalid PNG structure for PDF embedding.');
-  if (
-    view.byteLength < 33 ||
-    view.getUint32(0) !== 0x89504e47 ||
-    view.getUint32(4) !== 0x0d0a1a0a ||
-    view.getUint32(8) !== 13 ||
-    view.getUint32(12) !== 0x49484452 // IHDR must be the first chunk.
-  ) {
-    throw invalidPng();
-  }
-
-  assertCanvasDimensionsWithinBudget(view.getUint32(16), view.getUint32(20), 'Image for PDF');
-
-  // A later IHDR or animation frame must not override the checked dimensions.
-  let offset = 33;
-  while (offset < view.byteLength) {
-    if (view.byteLength - offset < 12) throw invalidPng();
-    const length = view.getUint32(offset);
-    const type = view.getUint32(offset + 4);
-    if (length > view.byteLength - offset - 12 || type === 0x49484452) throw invalidPng();
-    if (type === 0x6163544c || type === 0x6663544c || type === 0x66644154) {
-      throw new Error('Animated PNGs are not supported for PDF embedding.');
-    }
-    offset += length + 12;
-    if (type === 0x49454e44) { // IEND
-      if (length !== 0 || offset !== view.byteLength) throw invalidPng();
-      return;
-    }
-  }
-  throw invalidPng();
+  options?.signal?.throwIfAborted();
+  options?.onStage?.('Preparing download…');
+  return new Blob([traceResult.svg], { type: 'image/svg+xml' });
 }
 
 /**
  * Converts an Image (File or Blob) to PDF using pdf-lib.
  */
-export async function convertImageToPdf(file: File | Blob): Promise<Blob> {
+export async function convertImageToPdf(
+  file: File | Blob,
+  options: Pick<ConversionOptions, 'signal' | 'onStage'> = {},
+): Promise<Blob> {
+  options.signal?.throwIfAborted();
+  if (file.type === 'image/png') return pngPdfWorkerClient.convert(file, options);
   await assertRasterDecodeBudget(file);
-  const { PDFDocument } = await import('pdf-lib');
-  const pdfDoc = await PDFDocument.create();
-  if (typeof pdfDoc.setTitle === 'function') {
-    pdfDoc.setTitle('Converted with AnyFormat');
-    pdfDoc.setAuthor('l0ee');
-    pdfDoc.setCreator('AnyFormat');
-    pdfDoc.setProducer('AnyFormat (https://github.com/l0ee/anyformat) by l0ee');
-    pdfDoc.setCreationDate(new Date());
-    pdfDoc.setModificationDate(new Date());
+  options.signal?.throwIfAborted();
+  if (file.type !== 'image/jpeg' && file.type !== 'image/jpg') {
+    const pngBlob = await convertBlobToPng(file, options.signal);
+    options.signal?.throwIfAborted();
+    return pngPdfWorkerClient.convert(pngBlob, options);
   }
+  const { PDFDocument, concatTransformationMatrix, pushGraphicsState, popGraphicsState } = await import('pdf-lib');
+  const pdfDoc = await PDFDocument.create();
+  setPdfMetadata(pdfDoc);
 
   const arrayBuffer = await file.arrayBuffer();
 
-  const isJpeg = file.type === 'image/jpeg' || file.type === 'image/jpg';
-  let image;
-  if (isJpeg) {
-    image = await pdfDoc.embedJpg(arrayBuffer);
-  } else {
-    // Canvas conversion to PNG if non-PNG/JPEG image provided
-    if (file.type !== 'image/png') {
-      const pngBlob = await convertBlobToPng(file);
-      const pngBuffer = await pngBlob.arrayBuffer();
-      assertPngSafeToDecode(pngBuffer);
-      image = await pdfDoc.embedPng(pngBuffer);
-    } else {
-      assertPngSafeToDecode(arrayBuffer);
-      image = await pdfDoc.embedPng(arrayBuffer);
-    }
-  }
+  const image = await pdfDoc.embedJpg(arrayBuffer);
 
   assertCanvasDimensionsWithinBudget(image.width, image.height, 'Image for PDF');
 
-  const page = pdfDoc.addPage([image.width, image.height]);
+  const orientation = readJpegOrientation(arrayBuffer);
+  const { width, height } = image;
+  const page = pdfDoc.addPage(orientation >= 5 ? [height, width] : [width, height]);
+  if (orientation !== 1) {
+    // EXIF's top-left transforms expressed in PDF's bottom-left coordinates.
+    const transforms = {
+      2: [-1, 0, 0, 1, width, 0],
+      3: [-1, 0, 0, -1, width, height],
+      4: [1, 0, 0, -1, 0, height],
+      5: [0, -1, -1, 0, height, width],
+      6: [0, -1, 1, 0, 0, width],
+      7: [0, 1, 1, 0, 0, 0],
+      8: [0, 1, -1, 0, height, 0],
+    } as const;
+    const [a, b, c, d, e, f] = transforms[orientation];
+    page.pushOperators(pushGraphicsState(), concatTransformationMatrix(a, b, c, d, e, f));
+  }
   page.drawImage(image, {
     x: 0,
     y: 0,
     width: image.width,
     height: image.height,
   });
+  if (orientation !== 1) page.pushOperators(popGraphicsState());
 
   const pdfBytes = await pdfDoc.save();
   return new Blob([pdfBytes.buffer as ArrayBuffer], { type: 'application/pdf' });
@@ -263,60 +303,62 @@ export async function convertImageToPdf(file: File | Blob): Promise<Blob> {
 /**
  * Helper to convert arbitrary image blob to PNG blob via canvas.
  */
-function convertBlobToPng(blob: Blob): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    const url = URL.createObjectURL(blob);
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      const naturalWidth = img.naturalWidth || img.width;
-      const naturalHeight = img.naturalHeight || img.height;
-      try {
-        assertImageDecodeDimensions(naturalWidth, naturalHeight);
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      if (!Number.isFinite(naturalWidth) || !Number.isFinite(naturalHeight) || naturalWidth < 1 || naturalHeight < 1) {
-        reject(new Error('Image has invalid dimensions for PDF embedding'));
-        return;
-      }
+async function convertBlobToPng(blob: Blob, signal?: AbortSignal): Promise<Blob> {
+  signal?.throwIfAborted();
+  const img = new Image();
+  const url = URL.createObjectURL(blob);
+  let canvas: HTMLCanvasElement | undefined;
+  try {
+    await waitForCallback<void>(signal, (resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('Failed to load image for PDF embedding'));
+      img.src = url;
+    });
+    signal?.throwIfAborted();
+    const naturalWidth = img.naturalWidth || img.width;
+    const naturalHeight = img.naturalHeight || img.height;
+    assertImageDecodeDimensions(naturalWidth, naturalHeight);
 
-      // Cap dimensions according to canvas budget
-      const edgeScale = Math.min(1, MAX_CANVAS_EDGE / Math.max(naturalWidth, naturalHeight));
-      const areaScale = Math.min(1, Math.sqrt(MAX_CANVAS_PIXELS / (naturalWidth * naturalHeight)));
-      const scale = Math.min(edgeScale, areaScale);
-      const targetWidth = Math.max(1, Math.floor(naturalWidth * scale));
-      const targetHeight = Math.max(1, Math.floor(naturalHeight * scale));
+    // Cap dimensions according to canvas budget
+    const edgeScale = Math.min(1, MAX_CANVAS_EDGE / Math.max(naturalWidth, naturalHeight));
+    const areaScale = Math.min(1, Math.sqrt(MAX_CANVAS_PIXELS / (naturalWidth * naturalHeight)));
+    const scale = Math.min(edgeScale, areaScale);
+    const targetWidth = Math.max(1, Math.floor(naturalWidth * scale));
+    const targetHeight = Math.max(1, Math.floor(naturalHeight * scale));
 
-      assertCanvasDimensionsWithinBudget(targetWidth, targetHeight, 'Image for PDF');
+    assertCanvasDimensionsWithinBudget(targetWidth, targetHeight, 'Image for PDF');
 
-      const canvas = document.createElement('canvas');
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        reject(new Error('Canvas context unavailable'));
-        return;
-      }
-      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-      canvas.toBlob((b) => {
-        if (b) resolve(b);
-        else reject(new Error('Failed to convert image to PNG'));
-      }, 'image/png');
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('Failed to load image for PDF embedding'));
-    };
-    img.src = url;
-  });
+    canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas context unavailable');
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+    const outputCanvas = canvas;
+    const pngBlob = await waitForCallback<Blob | null>(signal, (resolve) => outputCanvas.toBlob(resolve, 'image/png'));
+    signal?.throwIfAborted();
+    if (!pngBlob) throw new Error('Failed to convert image to PNG');
+    return pngBlob;
+  } finally {
+    img.onload = null;
+    img.onerror = null;
+    img.removeAttribute?.('src');
+    URL.revokeObjectURL(url);
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
 }
 
 /**
  * Converts SVG text content to PDF by first rasterizing SVG to PNG blob, then embedding in PDF.
  */
-export async function convertSvgToPdf(svgContent: string): Promise<Blob> {
-  const pngBlob = await rasterizeSvgToBlob(svgContent, { scale: 2, format: 'png' });
-  return convertImageToPdf(pngBlob);
+export async function convertSvgToPdf(
+  svgContent: string,
+  options: Pick<ConversionOptions, 'signal' | 'onStage'> = {},
+): Promise<Blob> {
+  options.signal?.throwIfAborted();
+  const pngBlob = await rasterizeSvgToBlob(svgContent, { scale: 2, format: 'png', signal: options.signal });
+  return convertImageToPdf(pngBlob, options);
 }

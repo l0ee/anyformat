@@ -15,7 +15,11 @@ AnyFormat converts images in batches, traces images into SVGs, and exports selec
 | Convert files | Convert images, SVG files, and selected PDF pages. Choose an output for each file, preview results, and download individual files or a batch ZIP. |
 | Create SVG | Trace one image in Vector Studio or add several to Vector Batch. Adjust colors and detail, compare the result with the original, and inspect or copy the SVG source. Batch images use shared styles and tracing settings. |
 
-For raster inputs, PNG, JPEG, and WebP exports support resizing, including same-format exports. JPEG and WebP also have quality controls; JPEG exports let you choose a background for transparent images.
+Open **Image settings** for PNG, JPEG, WebP or AVIF output. Resize, center-crop, rotate, mirror, add a text watermark or remove the background with an on-device model. JPEG fills transparent areas with the selected color. **Compare live with original** renders the actual export beside the source and reports the size change.
+
+For JPEG, WebP and AVIF, choose **Balanced**, **Best quality**, a custom quality or **Target size**. The size search checks up to seven encodings at the requested dimensions. If none fits, reduce the width or height or raise the limit. Target sizes and file summaries use decimal KB and MB. Applying these settings to PNG outputs copies shared edits such as resizing and cropping and leaves out the size limit. **Saved presets** stores the format and settings, including watermark text, in this browser.
+
+**Rename batch outputs** adds a prefix and sequence number in queue order. Applying names includes filtered files. Reapply to include later additions or restore the original names at any time. **PDF tools** can merge two or more original images in queue order, or export all pages or an inclusive page range from one PDF as a ZIP. Image edits apply to individual raster exports. To merge edited images, add their exported files to a new queue.
 
 Vector Studio supports black-and-white and color tracing, palette editing, fullscreen comparison, and SVG cleanup. You can download the SVG or export the traced result as PNG or WebP at different sizes. The interface has keyboard shortcuts, light and dark themes, and reduced-motion support.
 
@@ -31,10 +35,11 @@ Both queues can stop and resume without losing completed results. Some canvas an
 
 | Convert files input | Available outputs |
 | --- | --- |
-| PNG | JPEG, WebP, SVG, PDF, PNG |
-| JPEG | PNG, WebP, SVG, PDF, JPEG |
-| WebP | PNG, JPEG, SVG, PDF, WebP |
-| BMP | PNG, JPEG, WebP, SVG, PDF |
+| PNG | JPEG, WebP, SVG, PDF, PNG, AVIF |
+| JPEG | PNG, WebP, SVG, PDF, JPEG, AVIF |
+| WebP | PNG, JPEG, SVG, PDF, WebP, AVIF |
+| BMP | PNG, JPEG, WebP, SVG, PDF, AVIF |
+| HEIC, HEIF, AVIF | PNG, JPEG, WebP, AVIF, SVG, PDF |
 | SVG | PNG, JPEG, WebP, PDF |
 | PDF | PNG, JPEG, WebP, SVG |
 
@@ -42,11 +47,18 @@ Vector Studio and Vector Batch accept PNG, JPEG, WebP, BMP, and GIF for tracing.
 
 ### Practical limits
 
-- PDF conversion exports one selected page at a time. PDF-to-SVG traces an image of that page; it does not preserve the original text or vector objects.
+- Individual PDF conversion exports one selected page. PDF tools process pages sequentially, opening each document once per export. While an export runs, you can switch workspaces or cancel the export. Combined page data is limited to 100 MB. PDF-to-SVG traces an image of that page; it does not preserve the original text or vector objects.
 - Tracing works best with simple logos and illustrations. Results depend on the source image and your settings; a smaller SVG file does not guarantee equivalent image quality.
 - Each file can be up to 100 MB, and each queue can hold up to 100 files.
 - Recognized raster headers exceeding 16,384 pixels per edge or 64 megapixels are rejected before decoding. Unknown header layouts fall back to the browser decoder. Output canvases have a smaller budget, so exports may be reduced in size. These checks do not bound the total memory used by a queue.
 - Format support depends on your browser's codecs. Tailwind CSS 4 requires Safari 16.4+, Chrome 111+, or Firefox 128+. Features such as native file sharing depend on browser support.
+- HEIC and HEIF are input-only. The decoder extracts a still image locally. It uses a PNG working copy limited to 100 MB, 8,192 pixels per edge and 16,777,216 pixels total. The queue reports any reduction. You can skip a slow import. Preparation times out after one minute per image. AVIF input requires browser decoding support. Crops use the image center and background removal can miss fine edges.
+
+## Offline use
+
+Open the production build over HTTPS or localhost. Wait for **Ready offline** in the footer before disconnecting. Use your browser's Install or Add to Home Screen command where supported. The first setup caches around 29 MB of app assets including image codecs, PDF resources and the foreground model. Close all open app tabs to activate an updated offline version. Clearing site data removes offline assets and saved presets.
+
+The local model is [U²-Net small](https://github.com/xuebinqin/U-2-Net) in [ONNX format from rembg](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx), SHA-256 `309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8`. The image tools use [ONNX Runtime Web](https://github.com/microsoft/onnxruntime), [heic-to](https://github.com/hoppergee/heic-to) and [jSquash AVIF](https://github.com/jamsinclair/jSquash). See the [image tool notices](public/image-tool-notices.txt) for versions, licenses and source links.
 
 ## Privacy
 

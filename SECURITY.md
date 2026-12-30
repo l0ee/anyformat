@@ -6,13 +6,13 @@ https://github.com/l0ee
 
 ## Browser-side privacy
 
-Image conversion, PDF page rendering, and SVG tracing run locally using browser APIs and Web Workers. The application has no file-upload backend.
+Image conversion, PDF page rendering, and SVG tracing run locally using browser APIs and Web Workers. The application has no file-upload backend. The production service worker caches a build-time list of same-origin assets with integrity checks. User files and generated downloads are excluded. Saving a preset explicitly persists settings and any watermark text in local storage.
 
 The production HTML includes a Content Security Policy (CSP) that restricts connections to the site's origin and local Blob URLs. Same-origin requests are still permitted, and the site loads application assets and Google Fonts. CSP adds a layer of protection; it does not establish that the site makes no network requests.
 
 The optional Node server sends CSP and other security headers. Static hosts use the HTML policy unless they add headers of their own. Browsers enforce multiple policies together. Vite development omits the HTML policy for React refresh and its development connection; production builds include it.
 
-`config/security-policy.js` defines both the HTML policy and the Node server's header. It allows Blob-backed PDF preview frames and `wasm-unsafe-eval` for PDF.js codecs. JavaScript `unsafe-eval` and inline scripts remain blocked. The build bundles codec assets and their licenses from the installed PDF.js package and serves them locally.
+`config/security-policy.js` defines both the HTML policy and the Node server's header. It allows Blob-backed PDF preview frames and `wasm-unsafe-eval` for PDF.js, image codecs and local model inference. JavaScript `unsafe-eval` and inline scripts remain blocked. The build bundles codec assets and their licenses from the installed PDF.js package and serves them locally.
 
 ## SVG rendering and XSS
 

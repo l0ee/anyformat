@@ -39,6 +39,10 @@ describe('UniversalQueue Filter Integration', () => {
 
 describe('UniversalQueue Component Rendering', () => {
   const defaultProps = {
+    pdfExport: {
+      run: vi.fn(), cancel: vi.fn(), reset: vi.fn(), busy: false, cancelling: false,
+      progress: '', error: '', disabled: false,
+    },
     onTargetFormatChange: vi.fn(),
     onApplyAllTargetFormat: vi.fn(),
     onRemoveItem: vi.fn(),

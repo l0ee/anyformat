@@ -13,6 +13,9 @@ const selectClass = 'min-h-11 min-w-0 rounded-xl border border-stone-300/80 bg-s
 export function QueueFilters({ value, onChange, visibleCount, totalCount }: QueueFiltersProps) {
   const searchId = useId();
   const active = hasQueueFilters(value);
+  const sortValue = (value.sortBy === 'name' || value.sortBy === 'size') && value.sortOrder === 'desc'
+    ? `${value.sortBy}-desc`
+    : value.sortBy || 'default';
   return (
     <div className="mb-3 rounded-2xl border border-stone-200/90 bg-stone-100/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
       <div className="flex flex-wrap items-center gap-2">
@@ -47,8 +50,25 @@ export function QueueFilters({ value, onChange, visibleCount, totalCount }: Queu
           </label>
           <label className="grid gap-1 text-xs text-stone-600 dark:text-slate-300">
             Sort
-            <select aria-label="Sort queue" value={value.sortBy || 'default'} onChange={(event) => onChange({ ...value, sortBy: event.target.value as UniversalFilterOptions['sortBy'] })} className={selectClass}>
-              <option value="default">Default order</option><option value="name">Name (A–Z)</option><option value="size">File size</option><option value="status">Status</option>
+            <select
+              aria-label="Sort queue"
+              value={sortValue}
+              onChange={(event) => {
+                const selected = event.target.value;
+                onChange({
+                  ...value,
+                  sortBy: selected === 'name-desc' ? 'name' : selected === 'size-desc' ? 'size' : selected as UniversalFilterOptions['sortBy'],
+                  sortOrder: selected === 'name-desc' || selected === 'size-desc' ? 'desc' : 'asc',
+                });
+              }}
+              className={selectClass}
+            >
+              <option value="default">Default order</option>
+              <option value="name">Name (A–Z)</option>
+              <option value="name-desc">Name (Z–A)</option>
+              <option value="size">File size (smallest first)</option>
+              <option value="size-desc">File size (largest first)</option>
+              <option value="status">Status</option>
             </select>
           </label>
         </div>

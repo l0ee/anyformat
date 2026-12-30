@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite';
 import path from 'path';
 import { PRODUCTION_CSP } from './config/security-policy.js';
 import { pdfjsAssets } from './config/pdfjs-assets.js';
+import { offlineApp } from './config/offline-app.js';
 
 // https://vitejs.dev/config/
 export default defineConfig(({ mode, command }) => {
@@ -16,6 +17,7 @@ export default defineConfig(({ mode, command }) => {
       react(),
       tailwindcss(),
       pdfjsAssets(),
+      offlineApp(),
       {
         name: 'replace-site-metadata',
         transformIndexHtml(html: string) {

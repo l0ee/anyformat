@@ -41,36 +41,39 @@ export const SUPPORTED_FORMATS: Record<string, FormatSpec> = {
     mime: 'image/png',
     label: 'PNG Image',
     category: 'image',
-    canExportTo: ['jpg', 'webp', 'svg', 'pdf', 'png'],
+    canExportTo: ['jpg', 'webp', 'svg', 'pdf', 'png', 'avif'],
   },
   jpg: {
     ext: 'jpg',
     mime: 'image/jpeg',
     label: 'JPEG Image',
     category: 'image',
-    canExportTo: ['png', 'webp', 'svg', 'pdf', 'jpg'],
+    canExportTo: ['png', 'webp', 'svg', 'pdf', 'jpg', 'avif'],
   },
   jpeg: {
     ext: 'jpeg',
     mime: 'image/jpeg',
     label: 'JPEG Image',
     category: 'image',
-    canExportTo: ['png', 'webp', 'svg', 'pdf', 'jpg'],
+    canExportTo: ['png', 'webp', 'svg', 'pdf', 'jpg', 'avif'],
   },
   webp: {
     ext: 'webp',
     mime: 'image/webp',
     label: 'WebP Image',
     category: 'image',
-    canExportTo: ['png', 'jpg', 'svg', 'pdf', 'webp'],
+    canExportTo: ['png', 'jpg', 'svg', 'pdf', 'webp', 'avif'],
   },
   bmp: {
     ext: 'bmp',
     mime: 'image/bmp',
     label: 'BMP Bitmap',
     category: 'image',
-    canExportTo: ['png', 'jpg', 'webp', 'svg', 'pdf'],
+    canExportTo: ['png', 'jpg', 'webp', 'svg', 'pdf', 'avif'],
   },
+  heic: { ext: 'heic', mime: 'image/heic', label: 'HEIC / HEIF', category: 'image', canExportTo: ['jpg', 'png', 'webp', 'avif', 'pdf', 'svg'] },
+  heif: { ext: 'heif', mime: 'image/heif', label: 'HEIC / HEIF', category: 'image', canExportTo: ['jpg', 'png', 'webp', 'avif', 'pdf', 'svg'] },
+  avif: { ext: 'avif', mime: 'image/avif', label: 'AVIF Image', category: 'image', canExportTo: ['png', 'jpg', 'webp', 'avif', 'pdf', 'svg'] },
   svg: {
     ext: 'svg',
     mime: 'image/svg+xml',
@@ -165,11 +168,18 @@ export interface ImageExportOptions {
   allowUpscaling?: boolean;
   quality?: number;
   background?: string;
+  targetBytes?: number;
+  crop?: 'square' | 'landscape' | 'portrait';
+  rotation?: 0 | 90 | 180 | 270;
+  flipX?: boolean;
+  flipY?: boolean;
+  watermark?: string;
+  removeBackground?: boolean;
 }
 
 export function supportsImageExportSettings(sourceExt: string, targetExt: string): boolean {
   return SUPPORTED_FORMATS[sourceExt]?.category === 'image'
-    && ['png', 'jpg', 'jpeg', 'webp'].includes(targetExt)
+    && ['png', 'jpg', 'jpeg', 'webp', 'avif'].includes(targetExt)
     && isSupportedConversion(sourceExt, targetExt);
 }
 
@@ -187,6 +197,9 @@ export interface ImageOutputMetadata {
 }
 
 export interface UniversalTaskItem {
+  outputStem?: string;
+  sourceBytes?: number;
+  normalizedSize?: { width: number; height: number };
   imageOutput?: ImageOutputMetadata;
   imageOptions?: ImageExportOptions;
   id: string;

@@ -29,7 +29,7 @@ export function calculateUniversalBatchMetrics(items: UniversalTaskItem[]): Univ
 
   for (const item of items) {
     if (item.status !== 'completed') continue;
-    const sourceSize = item.file?.size ?? 0;
+    const sourceSize = item.sourceBytes ?? item.file?.size ?? 0;
     const resultSize = item.resultSize ?? item.resultBlob?.size ?? 0;
     totalSourceBytes += sourceSize;
     totalResultBytes += resultSize;

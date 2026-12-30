@@ -93,8 +93,13 @@ function compressBuffer(res, content, encoding, release, callback) {
     }
   };
   try {
-    const compress = encoding === 'br' ? zlib.brotliCompress : zlib.gzip;
-    compress(content, finish);
+    // The offline installer requests all codec bundles at once. Keep dynamic
+    // compression fast enough that large WASM loaders do not stall the queue.
+    if (encoding === 'br') {
+      zlib.brotliCompress(content, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }, finish);
+    } else {
+      zlib.gzip(content, finish);
+    }
   } catch (error) {
     finish(error);
   }
@@ -147,7 +152,7 @@ function securityHeaders() {
 
 function cacheControl(filePath) {
   const basename = path.basename(filePath);
-  if (basename === 'index.html') return 'no-cache';
+  if (basename === 'index.html' || basename === 'service-worker.js') return 'no-cache';
   if (basename === 'robots.txt') return 'public, max-age=3600';
   if (filePath.includes(`${path.sep}assets${path.sep}`) && /-[A-Za-z0-9_-]{6,}\./.test(basename)) {
     return 'public, max-age=31536000, immutable';

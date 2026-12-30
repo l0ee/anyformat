@@ -12,25 +12,50 @@ export const ComparisonSlider: React.FC<ComparisonSliderProps> = ({
 }) => {
   const [sliderPosition, setSliderPosition] = useState(50);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenSupported, setFullscreenSupported] = useState(false);
+  const [fullscreenError, setFullscreenError] = useState('');
   const [hasInteracted, setHasInteracted] = useState(false);
   const containerRef = useRef<HTMLElement>(null);
+  const fullscreenRequestPending = useRef(false);
   const sliderId = useId();
 
   useEffect(() => {
     const handleFullscreenChange = () => {
-      setIsFullscreen(!!document.fullscreenElement);
+      setIsFullscreen(document.fullscreenElement === containerRef.current);
+      setFullscreenSupported(document.fullscreenEnabled !== false
+        && typeof containerRef.current?.requestFullscreen === 'function'
+        && typeof document.exitFullscreen === 'function');
+      setFullscreenError('');
     };
+    handleFullscreenChange();
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     return () => {
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
     };
   }, []);
 
-  const toggleFullscreen = useCallback(() => {
-    if (!document.fullscreenElement) {
-      containerRef.current?.requestFullscreen().catch(() => {});
-    } else {
-      document.exitFullscreen().catch(() => {});
+  const toggleFullscreen = useCallback(async () => {
+    const container = containerRef.current;
+    if (!container || fullscreenRequestPending.current) return;
+    const exiting = document.fullscreenElement === container;
+    fullscreenRequestPending.current = true;
+    setFullscreenError('');
+    try {
+      if (exiting) {
+        if (typeof document.exitFullscreen !== 'function') throw new Error('Fullscreen is unavailable.');
+        await document.exitFullscreen();
+      } else {
+        if (document.fullscreenEnabled === false || typeof container.requestFullscreen !== 'function') {
+          throw new Error('Fullscreen is unavailable.');
+        }
+        await container.requestFullscreen();
+      }
+    } catch {
+      setFullscreenError(exiting
+        ? 'Fullscreen could not be closed. Use your browser’s fullscreen controls to exit.'
+        : 'Fullscreen could not be opened. You can still compare the images here.');
+    } finally {
+      fullscreenRequestPending.current = false;
     }
   }, []);
 
@@ -85,18 +110,21 @@ export const ComparisonSlider: React.FC<ComparisonSliderProps> = ({
         isFullscreen ? 'h-screen rounded-none border-none' : 'h-[400px] sm:h-[500px]'
       }`}
     >
-      <button
+      {(fullscreenSupported || isFullscreen) && <button
         type="button"
         onClick={(e) => {
           e.stopPropagation();
-          toggleFullscreen();
+          void toggleFullscreen();
         }}
         onPointerDown={(e) => e.stopPropagation()}
         className="absolute bottom-16 right-4 sm:bottom-20 bg-black/50 hover:bg-black/70 text-white rounded-lg p-2.5 backdrop-blur z-40 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-pink-500"
         aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
       >
-        {isFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
-      </button>
+        {isFullscreen ? <Minimize2 aria-hidden="true" className="w-5 h-5" /> : <Maximize2 aria-hidden="true" className="w-5 h-5" />}
+      </button>}
+      <p role="status" aria-live="polite" className={fullscreenError
+        ? 'absolute bottom-28 left-4 right-4 z-40 rounded-lg bg-black/80 px-3 py-2 text-sm text-white'
+        : 'sr-only'}>{fullscreenError}</p>
 
       {/* Original Image (Left Side) */}
       <div className="absolute inset-0 flex items-center justify-center p-4">

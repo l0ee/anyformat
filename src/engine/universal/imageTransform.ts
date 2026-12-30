@@ -15,6 +15,9 @@ export function getImageExportErrors(options: ImageExportOptions = {}): Partial<
   if (options.background !== undefined && !/^#[\da-f]{6}$/i.test(options.background)) {
     errors.background = 'Background must be a six-digit hex color.';
   }
+  if (options.targetBytes !== undefined && (!Number.isSafeInteger(options.targetBytes) || options.targetBytes < 1)) {
+    errors.targetBytes = 'Enter a positive target size.';
+  }
   return errors;
 }
 
