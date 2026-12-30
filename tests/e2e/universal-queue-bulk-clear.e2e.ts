@@ -39,7 +39,7 @@ test('clears completed conversions, preserves other work, and releases completed
 
   await expect(page.getByRole('heading', { name: 'Format conversion queue (2)' })).toBeVisible();
   await expect(page.getByRole('button', { name: /Clear completed/ })).toHaveCount(0);
-  await page.getByRole('button', { name: /Convert all files/ }).click();
+  await page.getByRole('button', { name: /Convert (all files|remaining \(\d+\))/ }).click();
   await expect(page.getByText(/^Failed:/)).toBeVisible({ timeout: 60_000 });
   await page.getByRole('button', { name: 'Retry failed files' }).first().click();
   await expect(page.getByRole('region', { name: 'Format conversion queue (2)' }).getByRole('status', { name: 'Format conversion status' })).toContainText('0 ready · 0 processing · 1 completed · 1 failed', { timeout: 60_000 });

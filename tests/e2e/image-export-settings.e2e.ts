@@ -81,6 +81,7 @@ async function expectLiveNotificationClearOfFocus(page: Page, target: Locator, s
 
 for (const viewport of [{ width: 1280, height: 1024 }, { width: 390, height: 844 }, { width: 640, height: 512 }, { width: 320, height: 256 }]) {
   test(`keeps live notifications clear of changing keyboard focus at ${viewport.width}×${viewport.height}`, async ({ page }) => {
+    await page.clock.install();
     await page.setViewportSize(viewport);
     await page.goto('/');
     await page.locator('input[type="file"]').setInputFiles([
@@ -123,6 +124,8 @@ for (const viewport of [{ width: 1280, height: 1024 }, { width: 390, height: 844
     await expect(page.getByRole('button', { name: 'Download second.webp', exact: true })).toBeVisible();
     await expect(page.locator('.app-toast')).toHaveAttribute('role', 'status');
     await expect(page.locator('.app-toast')).toHaveAttribute('aria-live', 'polite');
+    // Freeze the 3s auto-dismiss timer while tabbing across all header/footer controls on slower CI runners.
+    await page.clock.pauseAt(Date.now());
     const feedback = page.getByRole('link', { name: 'Feedback', exact: true });
     await tabTo(page, feedback);
     await expectLiveNotificationClearOfFocus(page, feedback);
