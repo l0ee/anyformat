@@ -1,3 +1,4 @@
+import { formatFileSize } from '../utils/formatFileSize';
 import React, { useId, useState } from 'react';
 import { OptimizeOptions } from '../engine/types';
 import { ResultSizeSummary } from './ResultSizeSummary';
@@ -49,7 +50,7 @@ export const CodeInspector: React.FC<CodeInspectorProps> = ({
   };
 
   const resultBytes = new Blob([svgContent]).size;
-  const formattedSize = (resultBytes / 1024).toFixed(2);
+  const formattedSize = formatFileSize(resultBytes, 2);
 
   return (
     <section aria-labelledby={headingId} className="app-panel studio-export rounded-2xl text-stone-900 dark:text-white p-5 space-y-4">
@@ -57,7 +58,7 @@ export const CodeInspector: React.FC<CodeInspectorProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200/80 dark:border-slate-800 pb-4">
         <div>
           <h3 id={headingId} className="text-sm font-semibold text-stone-900 dark:text-slate-200">Download your result</h3>
-          <p className="text-xs font-mono text-stone-500 dark:text-slate-400">File Size: {formattedSize} KB</p>
+          <p className="text-xs font-mono text-stone-500 dark:text-slate-400">File Size: {formattedSize}</p>
           {sourceSize !== undefined && svgContent && !isProcessing && <ResultSizeSummary sourceBytes={sourceSize} resultBytes={resultBytes} />}
         </div>
 

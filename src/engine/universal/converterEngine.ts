@@ -1,9 +1,13 @@
+import { compressToSize } from './compression';
+import { cropRect, cutout, encodeAvif, watermark } from './photoTools';
+import { decodeHeic } from './heic';
 import { traceWorkerClient } from '../../workers/traceWorkerClient';
 import { rasterizeSvgToBlob } from '../svgRasterizer';
 import { convertImageToPdf, convertPdfToImage, convertPdfToSvg, convertSvgToPdf } from '../pdfConverter';
 import { ConversionOptions, ConversionStage, ImageExportOptions, ImageOutputMetadata, getFileExtension, isSupportedConversion, SUPPORTED_FORMATS } from './types';
 import { calculateOutputDimensions, getImageExportErrors } from './imageTransform';
 import { assertImageDecodeDimensions, assertRasterDecodeBudget } from '../../utils/imageDecodeLimits';
+import { waitForCallback } from '../abortCallback';
 
 /**
  * Universal File Converter Engine
@@ -36,6 +40,11 @@ export async function convertUniversalFile(
 
   onProgress?.(20);
   stage('Reading file…');
+
+  if (['heic', 'heif'].includes(sourceExt) && file.type !== 'image/png') {
+    file = await decodeHeic(file, signal);
+    signal?.throwIfAborted();
+  }
 
   // 1. Exporting to PDF (Image / SVG -> PDF)
   if (targetLower === 'pdf') {
@@ -82,7 +91,7 @@ export async function convertUniversalFile(
     const svgText = await file.text();
     signal?.throwIfAborted();
     const format = targetLower === 'jpg' ? 'jpeg' : (targetLower as 'png' | 'jpeg' | 'webp');
-    const blob = await rasterizeSvgToBlob(svgText, { scale: 2, format });
+    const blob = await rasterizeSvgToBlob(svgText, { scale: 2, format, signal });
     stage('Preparing download…');
     onProgress?.(100);
     return { blob, mimeType: `image/${format}`, filename: `${baseName}.${targetLower}` };
@@ -145,7 +154,7 @@ async function convertRasterViaCanvas(
   const url = URL.createObjectURL(file);
   let canvas: HTMLCanvasElement | undefined;
   try {
-    await new Promise<void>((resolve, reject) => {
+    await waitForCallback<void>(signal, (resolve, reject) => {
       img.onload = () => resolve();
       img.onerror = () => reject(new Error('Failed to load image file'));
       img.src = url;
@@ -154,7 +163,9 @@ async function convertRasterViaCanvas(
     const sourceWidth = img.naturalWidth || img.width;
     const sourceHeight = img.naturalHeight || img.height;
     assertImageDecodeDimensions(sourceWidth, sourceHeight);
-    const imageOutput = calculateOutputDimensions(sourceWidth, sourceHeight, options);
+    const { x, y, w, h } = cropRect(sourceWidth, sourceHeight, options.crop);
+    const swapped = options.rotation === 90 || options.rotation === 270;
+    const imageOutput = calculateOutputDimensions(swapped ? h : w, swapped ? w : h, options);
     const { width, height } = imageOutput;
 
     canvas = document.createElement('canvas');
@@ -163,23 +174,43 @@ async function convertRasterViaCanvas(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable');
 
-    // JPEG has no alpha channel; flatten transparency onto the selected color.
+    if (options.rotation || options.flipX || options.flipY || options.crop) {
+      ctx.save();
+      ctx.translate(width / 2, height / 2);
+      ctx.scale(options.flipX ? -1 : 1, options.flipY ? -1 : 1);
+      ctx.rotate((options.rotation ?? 0) * Math.PI / 180);
+      const dw = swapped ? height : width;
+      const dh = swapped ? width : height;
+      ctx.drawImage(img, x, y, w, h, -dw / 2, -dh / 2, dw, dh);
+      ctx.restore();
+    } else {
+      ctx.drawImage(img, 0, 0, width, height);
+    }
+    if (options.removeBackground) await cutout(ctx, signal);
     if (targetExt === 'jpg' || targetExt === 'jpeg') {
+      ctx.globalCompositeOperation = 'destination-over';
       ctx.fillStyle = options.background ?? '#FFFFFF';
       ctx.fillRect(0, 0, width, height);
+      ctx.globalCompositeOperation = 'source-over';
     }
-    ctx.drawImage(img, 0, 0, width, height);
-
+    if (options.watermark) watermark(ctx, options.watermark);
     const mimeType = SUPPORTED_FORMATS[targetExt].mime;
-    const quality = ['jpg', 'jpeg', 'webp'].includes(targetExt) ? (options.quality ?? 0.92) : undefined;
     const outputCanvas = canvas;
     onEncode?.();
-    const blob = await new Promise<Blob | null>((resolve) => outputCanvas.toBlob(resolve, mimeType, quality));
-    signal?.throwIfAborted();
-    if (!blob) throw new Error(`Failed to convert image to ${targetExt}`);
-    if (blob.type !== mimeType) {
-      throw new Error(`Browser returned ${blob.type} instead of requested ${mimeType}. WebP or requested format encoding may not be supported.`);
-    }
+    const encode = async (quality?: number) => {
+      signal?.throwIfAborted();
+      const result = await waitForCallback<Blob | null>(signal, resolve => outputCanvas.toBlob(resolve, mimeType, quality));
+      signal?.throwIfAborted();
+      if (!result) throw new Error(`Failed to convert image to ${targetExt}`);
+      if (result.type !== mimeType) {
+        throw new Error(`Browser returned ${result.type} instead of requested ${mimeType}. WebP or requested format encoding may not be supported.`);
+      }
+      return result;
+    };
+    const blob = targetExt === 'avif' ? await encodeAvif(ctx.getImageData(0, 0, width, height), options, signal)
+      : targetExt === 'png' ? await encode()
+      : options.targetBytes ? await compressToSize(options.targetBytes, encode)
+      : await encode(options.quality ?? 0.92);
     return { blob, imageOutput };
   } finally {
     img.onload = null;

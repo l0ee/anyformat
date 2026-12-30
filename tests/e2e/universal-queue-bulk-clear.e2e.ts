@@ -64,7 +64,7 @@ test('clears completed conversions, preserves other work, and releases completed
 
   const clearCompleted = page.getByRole('button', { name: 'Clear completed (1)' });
   await expect(clearCompleted).toBeEnabled();
-  await page.getByRole('button', { name: /Convert all files/ }).click();
+  await page.getByRole('button', { name: 'Convert remaining (1)' }).click();
   await expect(page.getByRole('progressbar', { name: 'Converting processing.svg' })).toBeVisible();
   await expect(clearCompleted).toBeDisabled();
   await expect(page.getByRole('region', { name: 'Format conversion queue (3)' }).getByRole('status', { name: 'Format conversion status' })).toContainText('0 ready · 0 processing · 2 completed · 1 failed', { timeout: 60_000 });

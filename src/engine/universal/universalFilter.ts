@@ -51,7 +51,7 @@ export function filterUniversalTasks(
       return orderMult * a.name.localeCompare(b.name);
     }
     if (options.sortBy === 'size') {
-      return orderMult * ((a.file?.size ?? 0) - (b.file?.size ?? 0));
+      return orderMult * ((a.sourceBytes ?? a.file?.size ?? 0) - (b.sourceBytes ?? b.file?.size ?? 0));
     }
     if (options.sortBy === 'status') {
       return orderMult * a.status.localeCompare(b.status);

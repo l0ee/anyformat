@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { formatFileSize } from './utils/formatFileSize';
+import { decodeHeic, heicSources } from './engine/universal/heic';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { Header } from './components/Header';
 import { HeroHeader } from './components/HeroHeader';
 import { LandingFeatures } from './components/LandingFeatures';
@@ -13,6 +15,7 @@ import { Footer } from './components/Footer';
 import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { UniversalDropzone } from './components/universal/UniversalDropzone';
 import { UniversalQueue } from './components/universal/UniversalQueue';
+import { usePdfExport } from './hooks/usePdfExport';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { getClipboardImages } from './components/clipboardPaste';
 import { X } from 'lucide-react';
@@ -101,6 +104,8 @@ export const App: React.FC = () => {
   const [universalItems, setUniversalItems] = useState<UniversalTaskItem[]>([]);
   const [isUniversalProcessing, setIsUniversalProcessing] = useState<boolean>(false);
   const [isUniversalStopping, setIsUniversalStopping] = useState(false);
+  const [isUniversalZipExporting, setIsUniversalZipExporting] = useState(false);
+  const isUniversalZipExportingRef = useRef(false);
 
   // Single file state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -160,6 +165,8 @@ export const App: React.FC = () => {
   const [batchItems, setBatchItems] = useState<BatchItem[]>([]);
   const [isBatchProcessing, setIsBatchProcessing] = useState<boolean>(false);
   const [isBatchStopping, setIsBatchStopping] = useState(false);
+  const [isBatchZipExporting, setIsBatchZipExporting] = useState(false);
+  const isBatchZipExportingRef = useRef(false);
   const batchAbortControllerRef = useRef<AbortController | null>(null);
   const universalAbortControllerRef = useRef<AbortController | null>(null);
   const isBatchProcessingRef = useRef(false);
@@ -172,6 +179,48 @@ export const App: React.FC = () => {
   const [isShortcutsOpen, setIsShortcutsOpen] = useState<boolean>(false);
 
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!toast) return;
+    const keepFocusClear = (event?: Event) => {
+      const banner = toastRef.current;
+      const panel = banner?.firstElementChild as HTMLElement | null;
+      const focused = document.activeElement;
+      if (!banner || !panel || !(focused instanceof HTMLElement)
+        || focused === document.body || banner.contains(focused)) return;
+      if (event?.type === 'scroll' && event.target instanceof Node && banner.contains(event.target)) return;
+
+      // Recheck the normal position after focus, scrolling, resize or replacement.
+      // Move the notification, never focus or the user's scroll position.
+      banner.style.top = '';
+      banner.style.bottom = '';
+      panel.style.maxHeight = '';
+      const focusTarget = focused instanceof HTMLInputElement && focused.type === 'file'
+        ? focused.labels?.[0] ?? focused : focused;
+      const control = focusTarget.getBoundingClientRect();
+      const notification = panel.getBoundingClientRect();
+      const gap = 8;
+      if (control.right + gap <= notification.left || control.left - gap >= notification.right
+        || control.bottom + gap <= notification.top || control.top - gap >= notification.bottom) return;
+
+      const above = Math.max(0, Math.min(window.innerHeight, control.top) - gap * 2);
+      const below = Math.max(0, window.innerHeight - Math.max(0, control.bottom) - gap * 2);
+      const placeAbove = above >= below;
+      banner.style.top = placeAbove ? `${gap}px` : 'auto';
+      banner.style.bottom = placeAbove ? 'auto' : `${gap}px`;
+      panel.style.maxHeight = `min(${placeAbove ? above : below}px, calc(100dvh - 16px))`;
+    };
+    keepFocusClear();
+    document.addEventListener('focusin', keepFocusClear);
+    document.addEventListener('scroll', keepFocusClear, true);
+    window.addEventListener('resize', keepFocusClear);
+    return () => {
+      document.removeEventListener('focusin', keepFocusClear);
+      document.removeEventListener('scroll', keepFocusClear, true);
+      window.removeEventListener('resize', keepFocusClear);
+    };
+  }, [toast]);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
     if (toastTimeoutRef.current) {
@@ -317,10 +366,15 @@ export const App: React.FC = () => {
   // consult the latest queue state before allocating any preview URLs.
   const intakeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const intakeVersionsRef = useRef({ single: 0, batch: 0, universal: 0 });
+  const heicIntakeRef = useRef<AbortController | null>(null);
+  const [preparingHeic, setPreparingHeic] = useState('');
+  const pdfExport = usePdfExport(isUniversalProcessing || isUniversalZipExporting || !!preparingHeic);
+  const universalBusy = isUniversalProcessing || pdfExport.busy;
   useEffect(() => () => {
     intakeVersionsRef.current.single++;
     intakeVersionsRef.current.batch++;
     intakeVersionsRef.current.universal++;
+    heicIntakeRef.current?.abort();
   }, []);
 
   const scheduleFileIntake = (mode: 'single' | 'batch' | 'universal', files: File[]) => {
@@ -334,8 +388,26 @@ export const App: React.FC = () => {
         try {
           // Byte-size rejection remains in the existing handlers. Avoid even
           // reading oversized files; SVG/PDF have no raster header to inspect.
-          if (file.size <= MAX_FILE_SIZE_BYTES) await assertRasterDecodeBudget(file);
-          accepted.push(file);
+          if (mode === 'universal' && file.size <= MAX_FILE_SIZE_BYTES && ['heic', 'heif'].includes(getFileExtension(file.name))) {
+            if (accepted.length + universalItemsRef.current.length >= MAX_QUEUE_CAPACITY) {
+              errors.push('HEIC skipped: queue full.');
+              continue;
+            }
+            const controller = new AbortController();
+            heicIntakeRef.current = controller;
+            setPreparingHeic(file.name);
+            try {
+              accepted.push(await decodeHeic(file, controller.signal));
+            } catch (error) {
+              if (!controller.signal.aborted) throw error;
+            } finally {
+              heicIntakeRef.current = null;
+              setPreparingHeic('');
+            }
+          } else {
+            if (file.size <= MAX_FILE_SIZE_BYTES) await assertRasterDecodeBudget(file);
+            accepted.push(file);
+          }
         } catch (error) {
           errors.push(`${file.name}: ${error instanceof Error ? error.message : 'Image preflight failed.'}`);
         }
@@ -718,11 +790,12 @@ export const App: React.FC = () => {
       id: Math.random().toString(36).substring(2, 9),
       file,
       name: file.name,
+      ...heicSources.get(file),
       sourceExt,
       targetExt,
       status: 'idle',
       progress: 0,
-      previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+      previewUrl: file.type.startsWith('image/') || SUPPORTED_FORMATS[sourceExt].category === 'image' ? URL.createObjectURL(file) : undefined,
       pageNumber: sourceExt === 'pdf' ? 1 : undefined,
     }));
 
@@ -775,7 +848,7 @@ export const App: React.FC = () => {
   };
 
   const handleUniversalPageChange = (id: string, pageNumber: number) => {
-    if (isUniversalProcessingRef.current) return;
+    if (isUniversalProcessingRef.current || pdfExport.busy) return;
     const updated = universalItemsRef.current.map((item) => {
       if (item.id !== id || item.pageNumber === pageNumber) return item;
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
@@ -786,18 +859,19 @@ export const App: React.FC = () => {
   };
 
   const handleUniversalTargetChange = (id: string, targetExt: string) => {
-    if (isUniversalProcessingRef.current) return;
+    if (isUniversalProcessingRef.current || pdfExport.busy) return;
     const updated = universalItemsRef.current.map((item) => {
       if (item.id !== id || item.targetExt === targetExt || !isSupportedConversion(item.sourceExt, targetExt)) return item;
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
-      return { ...resetUniversalResult(item), targetExt };
+      return { ...resetUniversalResult(item), targetExt, imageOptions: targetExt === 'png' && item.imageOptions
+        ? { ...item.imageOptions, targetBytes: undefined } : item.imageOptions };
     });
     universalItemsRef.current = updated;
     setUniversalItems(updated);
   };
 
   const handleUniversalApplyAllTarget = (targetExt: string) => {
-    if (isUniversalProcessingRef.current) return;
+    if (isUniversalProcessingRef.current || pdfExport.busy) return;
     const supportsEveryItem = universalItemsRef.current.every((item) =>
       isSupportedConversion(item.sourceExt, targetExt)
     );
@@ -808,7 +882,8 @@ export const App: React.FC = () => {
     const updated = universalItemsRef.current.map((item) => {
       if (item.targetExt === targetExt) return item;
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
-      return { ...resetUniversalResult(item), targetExt };
+      return { ...resetUniversalResult(item), targetExt, imageOptions: targetExt === 'png' && item.imageOptions
+        ? { ...item.imageOptions, targetBytes: undefined } : item.imageOptions };
     });
     universalItemsRef.current = updated;
     setUniversalItems(updated);
@@ -816,6 +891,8 @@ export const App: React.FC = () => {
   };
 
   const handleRemoveUniversalItem = (id: string) => {
+    if (pdfExport.busy) return;
+    pdfExport.reset();
     setUniversalItems((prev) => {
       const item = prev.find((i) => i.id === id);
       if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl);
@@ -825,6 +902,8 @@ export const App: React.FC = () => {
   };
 
   const handleClearCompletedUniversal = () => {
+    if (pdfExport.busy) return;
+    pdfExport.reset();
     setUniversalItems((prev) => {
       prev.forEach((item) => {
         if (item.status === 'completed') {
@@ -837,7 +916,7 @@ export const App: React.FC = () => {
   };
 
   const handleRetryFailedUniversal = () => {
-    if (isUniversalProcessingRef.current) return;
+    if (isUniversalProcessingRef.current || pdfExport.busy) return;
 
     const failedIds = universalItemsRef.current
       .filter((item) => item.status === 'error')
@@ -856,7 +935,10 @@ export const App: React.FC = () => {
   };
 
   const handleClearUniversalQueue = () => {
+    if (pdfExport.busy) return;
+    pdfExport.reset();
     universalAbortControllerRef.current?.abort();
+    heicIntakeRef.current?.abort();
     pngPdfWorkerClient.dispose();
     intakeVersionsRef.current.universal++;
     universalItems.forEach((item) => {
@@ -868,21 +950,35 @@ export const App: React.FC = () => {
     showToast('AnyFormat queue cleared', 'info');
   };
 
-  const handleImageOptionsChange = (id: string, options: ImageExportOptions, applyAll = false) => {
-    if (isUniversalProcessingRef.current) return;
+  const renameOutputs = (prefix: string) => {
+    if (isUniversalProcessingRef.current || pdfExport.busy) return;
+    const updated = universalItemsRef.current.map((item, index) => {
+      const outputStem = prefix ? prefix + '-' + String(index + 1).padStart(3, '0') : undefined;
+      const original = item.name.replace(/\.[^/.]+$/, '') + (item.pageNumber && item.pageNumber > 1 ? '_p' + item.pageNumber : '');
+      return { ...item, outputStem, resultFilename: item.resultBlob ? (outputStem ?? original) + '.' + item.targetExt : undefined };
+    });
+    universalItemsRef.current = updated;
+    setUniversalItems(updated);
+  };
+
+  const handleImageOptionsChange = (id: string, options: ImageExportOptions, applyAll = false, target?: string) => {
+    if (isUniversalProcessingRef.current || pdfExport.busy) return;
     if (applyAll && Object.keys(getImageExportErrors(options)).length > 0) return;
     const updated = universalItemsRef.current.map((item) => {
-      const compatible = supportsImageExportSettings(item.sourceExt, item.targetExt);
+      const compatible = supportsImageExportSettings(item.sourceExt, target ?? item.targetExt);
       if (!compatible || (!applyAll && item.id !== id)) return item;
+      const targetExt = target ?? item.targetExt;
+      const imageOptions = { ...options };
+      if (targetExt === 'png') delete imageOptions.targetBytes;
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
-      return { ...resetUniversalResult(item), imageOptions: { ...options } };
+      return { ...resetUniversalResult(item), targetExt, imageOptions };
     });
     universalItemsRef.current = updated;
     setUniversalItems(updated);
   };
 
   const startUniversalConversion = async (targetIds?: string[] | unknown) => {
-    if (isUniversalProcessingRef.current) return;
+    if (isUniversalProcessingRef.current || pdfExport.busy) return;
     const ids = Array.isArray(targetIds) ? targetIds : undefined;
     const invalidItem = universalItemsRef.current.find((item) => item.status === 'idle'
       && (!ids || ids.includes(item.id))
@@ -961,7 +1057,7 @@ export const App: React.FC = () => {
                     progress: 100,
                     stage: undefined,
                     resultBlob: result.blob,
-                    resultFilename: result.filename,
+                    resultFilename: i.outputStem ? i.outputStem + '.' + i.targetExt : result.filename,
                     resultUrl,
                     resultSize: result.blob.size,
                     imageOutput: result.imageOutput,
@@ -1037,6 +1133,7 @@ export const App: React.FC = () => {
   };
 
   const exportBatchZipFiles = async () => {
+    if (isBatchZipExportingRef.current) return;
     const exportItems = batchItems
       .filter((item) => item.status === 'completed' && item.svgResult)
       .map((item) => ({
@@ -1045,6 +1142,8 @@ export const App: React.FC = () => {
       }));
 
     if (exportItems.length === 0) return;
+    isBatchZipExportingRef.current = true;
+    setIsBatchZipExporting(true);
     try {
       const zipBlob = await exportBatchZip(exportItems);
       downloadBlob(zipBlob, 'vectorized_batch.zip');
@@ -1052,10 +1151,14 @@ export const App: React.FC = () => {
     } catch (err) {
       console.error('ZIP export error:', err);
       showToast('Failed to export ZIP file', 'error');
+    } finally {
+      isBatchZipExportingRef.current = false;
+      setIsBatchZipExporting(false);
     }
   };
 
   const exportUniversalZip = async () => {
+    if (isUniversalZipExportingRef.current || pdfExport.busy) return;
     const exportItems = universalItems
       .filter((i) => i.status === 'completed' && i.resultBlob)
       .map((i) => ({
@@ -1064,6 +1167,8 @@ export const App: React.FC = () => {
       }));
 
     if (exportItems.length === 0) return;
+    isUniversalZipExportingRef.current = true;
+    setIsUniversalZipExporting(true);
     try {
       const zipBlob = await exportBatchZip(exportItems);
       downloadBlob(zipBlob, 'converted_files.zip');
@@ -1071,6 +1176,9 @@ export const App: React.FC = () => {
     } catch (err) {
       console.error('ZIP export error:', err);
       showToast('Failed to export ZIP file', 'error');
+    } finally {
+      isUniversalZipExportingRef.current = false;
+      setIsUniversalZipExporting(false);
     }
   };
 
@@ -1092,7 +1200,7 @@ export const App: React.FC = () => {
     onToggleTheme: () => setDarkMode((prev) => !prev),
     onConvert: () => {
       if (activeTab === 'universal') {
-        if (!isUniversalProcessing && universalItems.length > 0) {
+        if (!universalBusy && universalItems.length > 0) {
           if (!universalItems.some((item) => item.status === 'idle') && universalItems.some((item) => item.status === 'error')) {
             handleRetryFailedUniversal();
           } else {
@@ -1143,7 +1251,7 @@ export const App: React.FC = () => {
           handleBatchFileSelectRef.current(files);
         }
       } else if (activeTab === 'universal') {
-        if (!isUniversalProcessing) {
+        if (!universalBusy) {
           handleUniversalFilesAddedRef.current(files);
         }
       }
@@ -1151,7 +1259,7 @@ export const App: React.FC = () => {
 
     window.addEventListener('paste', handleWindowPaste);
     return () => window.removeEventListener('paste', handleWindowPaste);
-  }, [activeTab, isBatchProcessing, isUniversalProcessing]);
+  }, [activeTab, isBatchProcessing, universalBusy]);
 
   const hasActiveFiles = activeTab === 'single' ? Boolean(selectedFile) : activeTab === 'batch' ? batchItems.length > 0 : universalItems.length > 0;
 
@@ -1172,13 +1280,14 @@ export const App: React.FC = () => {
       {/* Toast Notification Banner */}
       {toast && (
         <div
+          ref={toastRef}
           className="app-toast fixed inset-x-3 bottom-16 z-[60] flex justify-center sm:inset-x-auto sm:bottom-5 sm:right-5"
           role={toast.type === 'error' ? 'alert' : 'status'}
           aria-live={toast.type === 'error' ? 'assertive' : 'polite'}
           aria-atomic="true"
         >
           <div
-            className={`max-w-md rounded-2xl border border-white/20 px-4 py-3 text-sm font-semibold text-white shadow-2xl backdrop-blur-xl ${
+            className={`flex max-h-[calc(100dvh-80px)] max-w-md items-start overflow-y-auto rounded-2xl border border-white/20 px-4 py-3 text-sm font-semibold text-white shadow-2xl backdrop-blur-xl sm:max-h-[calc(100dvh-36px)] ${
               toast.type === 'success'
                 ? 'bg-emerald-700/95'
                 : toast.type === 'error'
@@ -1186,12 +1295,12 @@ export const App: React.FC = () => {
                 : 'bg-indigo-700/95'
             }`}
           >
-            <span>{toast.message}</span>
+            <span className="min-w-0 wrap-anywhere py-3">{toast.message}</span>
             <button type="button" aria-label="Dismiss notification" onClick={() => {
               if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
               toastTimeoutRef.current = null;
               setToast(null);
-            }} className="ml-3 inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-white hover:bg-white/20"><X aria-hidden="true" className="h-4 w-4" /></button>
+            }} className="sticky top-1.5 ml-3 inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg text-white hover:bg-white/20"><X aria-hidden="true" className="h-4 w-4" /></button>
           </div>
         </div>
       )}
@@ -1235,7 +1344,7 @@ export const App: React.FC = () => {
                         {selectedFile.name}
                       </h4>
                       <p className="mt-0.5 text-xs text-stone-600 dark:text-slate-400">
-                        {(selectedFile.size / 1024).toFixed(1)} KB • {dimensions.width} x {dimensions.height} px
+                        {formatFileSize(selectedFile.size)} • {dimensions.width} x {dimensions.height} px
                       </p>
                     </div>
                   </div>
@@ -1341,6 +1450,7 @@ export const App: React.FC = () => {
                   onClearQueue={handleClearBatchQueue}
                   onStartBatch={startBatchProcess}
                   onExportZip={exportBatchZipFiles}
+                  isExportingZip={isBatchZipExporting}
                   isProcessing={isBatchProcessing}
                   isStopping={isBatchStopping}
                   onStop={stopBatchProcess}
@@ -1351,10 +1461,20 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <div className="space-y-8">
-            <UniversalDropzone onFilesAdded={handleUniversalFilesAdded} disabled={isUniversalProcessing} compact={universalItems.length > 0} />
+            <UniversalDropzone onFilesAdded={handleUniversalFilesAdded} disabled={universalBusy} compact={universalItems.length > 0} />
+            {preparingHeic && (
+              <div className="app-panel flex items-center gap-3 rounded-xl px-4 text-sm">
+                <p role="status" className="min-w-0 flex-1 truncate">Preparing {preparingHeic} locally…</p>
+                <button type="button" className="min-h-11 font-semibold" onClick={() => heicIntakeRef.current?.abort()}>
+                  Skip image
+                </button>
+              </div>
+            )}
 
             {universalItems.length > 0 && (
               <UniversalQueue
+                pdfExport={pdfExport}
+                onRename={renameOutputs}
                 onImageOptionsChange={handleImageOptionsChange}
                 items={universalItems}
                 onTargetFormatChange={handleUniversalTargetChange}
@@ -1364,6 +1484,7 @@ export const App: React.FC = () => {
                 onStartConversion={startUniversalConversion}
                 onDownloadItem={downloadUniversalItem}
                 onExportZip={exportUniversalZip}
+                isExportingZip={isUniversalZipExporting}
                 onOpenInStudio={(task) => {
                   handleSingleFileSelect([task.file]);
                   setActiveTab('single');

@@ -1,5 +1,6 @@
 import { RasterizeOptions } from './types';
 import { MAX_CANVAS_EDGE, MAX_CANVAS_PIXELS } from './canvasLimits';
+import { waitForCallback } from './abortCallback';
 
 function parseLength(val: string | null): { value: number; isPercent: boolean } | null {
   if (!val) return null;
@@ -110,7 +111,9 @@ export async function rasterizeSvgToBlob(
   const quality = options.quality ?? 0.92;
 
   try {
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mimeType, quality));
+    options.signal?.throwIfAborted();
+    const blob = await waitForCallback<Blob | null>(options.signal, (resolve) => canvas.toBlob(resolve, mimeType, quality));
+    options.signal?.throwIfAborted();
     if (!blob) throw new Error('Canvas to Blob conversion failed.');
     if (options.format && blob.type !== mimeType) {
       throw new Error(`Browser returned ${blob.type} instead of ${mimeType}.`);
@@ -128,11 +131,13 @@ export async function rasterizeSvgToDataUrl(
 ): Promise<string> {
   const canvas = await svgToCanvas(svgString, options);
   try {
+    options.signal?.throwIfAborted();
     const mimeType =
       options.format === 'jpeg' ? 'image/jpeg' : options.format === 'webp' ? 'image/webp' : 'image/png';
     const quality = options.quality ?? 0.92;
 
     const dataUrl = canvas.toDataURL(mimeType, quality);
+    options.signal?.throwIfAborted();
     if (options.format) {
       const match = dataUrl.match(/^data:([^;,]+)/);
       const actualMime = match ? match[1] : '';
@@ -152,6 +157,7 @@ export async function svgToCanvas(
   svgString: string,
   options: RasterizeOptions = {}
 ): Promise<HTMLCanvasElement> {
+  options.signal?.throwIfAborted();
   if (options.scale !== undefined && (!Number.isFinite(options.scale) || options.scale <= 0)) {
     throw new Error('Scale must be a positive, finite number.');
   }
@@ -225,11 +231,12 @@ export async function svgToCanvas(
     img = image;
     image.crossOrigin = 'anonymous';
     const imageUrl = url;
-    await new Promise<void>((resolve, reject) => {
+    await waitForCallback<void>(options.signal, (resolve, reject) => {
       image.onload = () => resolve();
       image.onerror = (err) => reject(new Error(`Failed to load SVG image into canvas: ${err}`));
       image.src = imageUrl;
     });
+    options.signal?.throwIfAborted();
     ctx.drawImage(image, 0, 0, targetWidth, targetHeight);
     return canvas;
   } catch (error) {

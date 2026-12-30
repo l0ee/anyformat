@@ -39,6 +39,7 @@ export interface PaletteColor {
 }
 
 export interface RasterizeOptions {
+  signal?: AbortSignal;
   width?: number;
   height?: number;
   scale?: number;

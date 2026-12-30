@@ -1,3 +1,4 @@
+import { formatFileSize } from '../utils/formatFileSize';
 import React, { useId, useState } from 'react';
 import { Image } from 'lucide-react';
 import { BatchItem } from '../engine/types';
@@ -10,13 +11,14 @@ interface BatchQueueProps {
   onClearQueue: () => void;
   onStartBatch: (targetIds?: string[]) => void;
   onExportZip: () => void;
+  isExportingZip?: boolean;
   isProcessing: boolean;
   isStopping?: boolean;
   onStop?: () => void;
   onDownloadItem?: (id: string) => void;
 }
 
-export const BatchQueue: React.FC<BatchQueueProps> = ({ items, onRemoveItem, onClearQueue, onStartBatch, onExportZip, isProcessing, isStopping, onStop, onDownloadItem }) => {
+export const BatchQueue: React.FC<BatchQueueProps> = ({ items, onRemoveItem, onClearQueue, onStartBatch, onExportZip, isExportingZip = false, isProcessing, isStopping, onStop, onDownloadItem }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const headingId = useId();
   const statusId = useId();
@@ -39,8 +41,8 @@ export const BatchQueue: React.FC<BatchQueueProps> = ({ items, onRemoveItem, onC
         </div>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={onClearQueue} disabled={isProcessing} className="min-h-11 rounded-xl border border-stone-300 bg-[#faf5ef] px-4 py-2 text-xs font-semibold uppercase text-stone-700 transition-colors motion-reduce:transition-none hover:bg-[#f3ebe1] disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700">Clear all</button>
-          {completedCount > 0 && (
-            <button type="button" onClick={onExportZip} aria-describedby={zipHelpId} className="min-h-11 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 px-4 py-2 text-xs font-bold uppercase tracking-wider text-white transition-colors motion-reduce:transition-none hover:from-rose-700 hover:to-pink-700">Export {completedCount} as ZIP</button>
+          {(completedCount > 0 || isExportingZip) && (
+            <button type="button" onClick={onExportZip} disabled={isExportingZip} aria-busy={isExportingZip} aria-describedby={zipHelpId} className="min-h-11 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 px-4 py-2 text-xs font-bold uppercase tracking-wider text-white transition-colors motion-reduce:transition-none hover:from-rose-700 hover:to-pink-700">{isExportingZip ? 'Preparing ZIP…' : `Export ${completedCount} as ZIP`}</button>
           )}
           {(!isFinished || errorCount > 0) && (
             <button
@@ -65,9 +67,9 @@ export const BatchQueue: React.FC<BatchQueueProps> = ({ items, onRemoveItem, onC
 
       {isProcessing && <WorkflowProgress finished={completedCount + errorCount} completed={completedCount} total={items.length} stage={items.find((item) => item.status === 'processing')?.stage} stopping={isStopping} onStop={onStop} />}
 
-      {completedCount > 0 && (
-        <p id={zipHelpId} className="rounded-xl bg-stone-100/80 px-3 py-2 text-xs text-stone-700 dark:bg-slate-800/70 dark:text-slate-300">
-          The ZIP contains the {completedCount} completed SVG file{completedCount === 1 ? '' : 's'} in this queue.
+      {(completedCount > 0 || isExportingZip) && (
+        <p id={zipHelpId} role={isExportingZip ? 'status' : undefined} aria-label="ZIP export status" aria-live="polite" aria-atomic="true" className="rounded-xl bg-stone-100/80 px-3 py-2 text-xs text-stone-700 dark:bg-slate-800/70 dark:text-slate-300">
+          {isExportingZip ? 'Preparing ZIP from the completed files selected when export started. Queue changes will not affect this archive.' : `The ZIP contains the ${completedCount} completed SVG file${completedCount === 1 ? '' : 's'} in this queue.`}
         </p>
       )}
 
@@ -82,7 +84,7 @@ export const BatchQueue: React.FC<BatchQueueProps> = ({ items, onRemoveItem, onC
                   {item.previewUrl ? <img src={item.previewUrl} alt="" className="h-10 w-10 shrink-0 rounded-lg border border-stone-200 object-cover dark:border-slate-800" /> : <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-stone-200 text-stone-500 dark:border-slate-800"><Image className="h-5 w-5" aria-hidden="true" /></div>}
                   <div className="min-w-0">
                     <h4 className="truncate text-xs font-medium text-stone-900 dark:text-white">{item.name}</h4>
-                    <p className="text-[11px] text-stone-600 dark:text-slate-400">{(item.file.size / 1024).toFixed(1)} KB · {item.status === 'completed' ? 'Completed' : item.status === 'error' ? `Failed: ${item.error || 'Tracing failed'}` : item.status === 'processing' ? 'Processing' : 'Ready'}</p>
+                    <p className="text-[11px] text-stone-600 dark:text-slate-400">{formatFileSize(item.file.size)} · {item.status === 'completed' ? 'Completed' : item.status === 'error' ? `Failed: ${item.error || 'Tracing failed'}` : item.status === 'processing' ? 'Processing' : 'Ready'}</p>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 sm:justify-end">

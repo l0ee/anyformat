@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { readImageHeaderDimensions } from './imageHeader';
 import { assertRasterDecodeBudget } from './imageDecodeLimits';
 
 describe('readImageHeaderDimensions', () => {
+  it('checks HEIF image properties before decoding, without trusting arbitrary ispe strings', async () => {
+    const data = new Uint8Array(readFileSync('tests/fixtures/red.heic'));
+    expect(await readImageHeaderDimensions(new Blob([data]))).toEqual({ width: 96, height: 64 });
+    const property = Buffer.from(data).indexOf('ispe');
+    new DataView(data.buffer).setUint32(property + 8, 20_000);
+    await expect(assertRasterDecodeBudget(new Blob([data]))).rejects.toThrow('20000x64');
+    expect(await readImageHeaderDimensions(new Blob([data.slice(0, property + 10)]))).toBeNull();
+    new DataView(data.buffer).setUint32(Buffer.from(data).indexOf('ipco'), 0x6d646174); // mdat
+    expect(await readImageHeaderDimensions(new Blob([data]))).toBeNull();
+  });
+
   it('parses PNG dimensions from header', async () => {
     const buffer = new Uint8Array(32);
     const view = new DataView(buffer.buffer);

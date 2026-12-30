@@ -63,6 +63,13 @@ describe('filterUniversalTasks', () => {
     expect(res[0].id).toBe('3');
   });
 
+  it('sorts normalized HEIC files by the original size shown in the queue', () => {
+    const photo = { ...sampleItems[0], sourceExt: 'heic', file: new File(['png'], 'photo.heic'), sourceBytes: 12 };
+    const other = { ...sampleItems[2], file: new File(['vector'], 'logo.svg') };
+    const sorted = filterUniversalTasks([photo, other], { ...DEFAULT_QUEUE_FILTERS, sortBy: 'size' });
+    expect(sorted.map((item) => item.id)).toEqual([other.id, photo.id]);
+  });
+
   it('sorts queue items by name and size correctly', () => {
     const sortItems: UniversalTaskItem[] = [
       {

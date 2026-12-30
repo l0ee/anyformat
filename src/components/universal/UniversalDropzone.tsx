@@ -38,7 +38,7 @@ export function UniversalDropzone({ onFilesAdded, disabled = false, compact = fa
         if (event.target.files?.length) submit(Array.from(event.target.files));
         event.target.value = '';
       }} />
-      <FileUploadSurface inputId={inputId} headingId={headingId} descriptionId={descriptionId} heading={compact ? 'Add more files' : 'Choose the files you want to convert'} description={`PNG, JPEG, WebP, BMP, SVG, PDF · up to ${MAX_FILE_SIZE_LABEL} per file`} compact={compact} dragging={dragging} disabled={disabled} onDragOver={(event) => {
+      <FileUploadSurface inputId={inputId} headingId={headingId} descriptionId={descriptionId} heading={compact ? 'Add more files' : 'Choose the files you want to convert'} description={`PNG, JPEG, WebP, BMP, HEIC, HEIF, AVIF, SVG, PDF · up to ${MAX_FILE_SIZE_LABEL} per file`} compact={compact} dragging={dragging} disabled={disabled} onDragOver={(event) => {
         event.preventDefault();
         if (!disabled) setDragging(true);
       }} onDragLeave={() => setDragging(false)} onDrop={(event) => {

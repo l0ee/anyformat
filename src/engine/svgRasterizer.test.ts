@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { rasterizeSvgToBlob, rasterizeSvgToDataUrl, svgToCanvas } from './svgRasterizer';
 import { MAX_CANVAS_EDGE, MAX_CANVAS_PIXELS } from './canvasLimits';
+import type { RasterizeOptions } from './types';
 
 interface RasterizerMocks {
   canvas: HTMLCanvasElement;
@@ -346,5 +347,175 @@ describe('SVG raster blob encoding', () => {
     expect(canvas.width).toBe(0);
     expect(canvas.height).toBe(0);
     expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:svg-rasterizer-test');
+  });
+});
+
+describe('SVG callback cancellation lifecycle', () => {
+  function setup() {
+    const mocks = installRasterizerMocks({ width: '64', height: '48' });
+    const controller = new AbortController();
+    const add = vi.spyOn(controller.signal, 'addEventListener');
+    const remove = vi.spyOn(controller.signal, 'removeEventListener');
+    const images: Array<{
+      onload: (() => void) | null;
+      onerror: ((error: unknown) => void) | null;
+      removeAttribute: ReturnType<typeof vi.fn>;
+    }> = [];
+    const loads: Array<() => void> = [];
+    const failures: Array<(error: unknown) => void> = [];
+    const encodes: BlobCallback[] = [];
+    // Plain mock properties need accessors for exact release counting.
+    for (const edge of ['width', 'height'] as const) {
+      let size = 0;
+      Object.defineProperty(mocks.canvas, edge, { configurable: true, get: () => size, set: (value: number) => { size = value; } });
+    }
+    const width = vi.spyOn(mocks.canvas, 'width', 'set');
+    const height = vi.spyOn(mocks.canvas, 'height', 'set');
+    vi.stubGlobal('Image', class {
+      onload: (() => void) | null = null;
+      onerror: ((error: unknown) => void) | null = null;
+      removeAttribute = vi.fn();
+      constructor() { images.push(this); }
+      set src(_value: string) {
+        loads.push(this.onload!);
+        failures.push(this.onerror!);
+      }
+    });
+    mocks.toBlob.mockImplementation((callback: BlobCallback) => { encodes.push(callback); });
+    const options: RasterizeOptions = { signal: controller.signal, format: 'webp', scale: 2, quality: 0.75 };
+    const observe = (promise: Promise<unknown>) => {
+      const outcome = vi.fn();
+      const settled = promise.then(
+        (value) => { outcome('resolved', value); },
+        (reason: unknown) => { outcome('rejected', reason); },
+      );
+      return { outcome, settled };
+    };
+    const cleaned = (listeners: number) => {
+      expect(images[0].onload).toBeNull();
+      expect(images[0].onerror).toBeNull();
+      expect(images[0].removeAttribute).toHaveBeenCalledExactlyOnceWith('src');
+      expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:svg-rasterizer-test');
+      expect(width.mock.calls.filter(([value]) => value === 0)).toHaveLength(1);
+      expect(height.mock.calls.filter(([value]) => value === 0)).toHaveLength(1);
+      expect(add).toHaveBeenCalledTimes(listeners);
+      expect(remove).toHaveBeenCalledTimes(listeners);
+      for (const [event, listener] of add.mock.calls) {
+        expect(event).toBe('abort');
+        expect(remove).toHaveBeenCalledWith('abort', listener);
+      }
+    };
+    return { ...mocks, controller, options, images, loads, failures, encodes, observe, cleaned };
+  }
+
+  it.each(['canvas', 'blob', 'data URL'])('rejects an early abort before %s allocations', async (output) => {
+    const probe = setup();
+    const reason = new Error('Already stopped');
+    probe.controller.abort(reason);
+    const render = output === 'canvas' ? svgToCanvas : output === 'blob' ? rasterizeSvgToBlob : rasterizeSvgToDataUrl;
+    await expect(render('<svg />', probe.options)).rejects.toBe(reason);
+    expect(probe.createCanvas).not.toHaveBeenCalled();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(probe.images).toHaveLength(0);
+  });
+
+  it.each(['decode', 'encode'] as const)('settles held %s before release and ignores duplicates during a retry', async (phase) => {
+    const probe = setup();
+    const first = probe.observe(rasterizeSvgToBlob('<svg />', probe.options));
+    if (phase === 'encode') {
+      probe.loads[0]();
+      await vi.waitFor(() => expect(probe.encodes).toHaveLength(1));
+    }
+    const reason = new Error(`Stopped during ${phase}`);
+    probe.controller.abort(reason);
+    await vi.waitFor(() => expect(first.outcome).toHaveBeenCalledExactlyOnceWith('rejected', reason));
+    await first.settled;
+    probe.cleaned(phase === 'decode' ? 1 : 2);
+
+    // Use a different canvas for the active retry; stale callbacks must not release it.
+    const retryCanvas = { width: 0, height: 0, getContext: () => probe.canvas.getContext('2d'), toBlob: probe.toBlob };
+    probe.createCanvas.mockReturnValueOnce(retryCanvas);
+    const retry = probe.observe(rasterizeSvgToBlob('<svg />', { ...probe.options, signal: new AbortController().signal }));
+    probe.loads[1]();
+    await vi.waitFor(() => expect(probe.encodes).toHaveLength(phase === 'decode' ? 1 : 2));
+    if (phase === 'decode') {
+      probe.loads[0](); probe.loads[0](); probe.failures[0]('late decode error');
+    } else {
+      probe.encodes[0](new Blob(['late'], { type: 'image/webp' })); probe.encodes[0](null);
+    }
+    await Promise.resolve();
+    expect(retry.outcome).not.toHaveBeenCalled();
+    expect(retryCanvas.width).toBe(128);
+    expect(retryCanvas.height).toBe(96);
+    const blob = new Blob(['retry'], { type: 'image/webp' });
+    probe.encodes[probe.encodes.length - 1](blob);
+    await retry.settled;
+    expect(retry.outcome).toHaveBeenCalledExactlyOnceWith('resolved', blob);
+    expect(first.outcome).toHaveBeenCalledExactlyOnceWith('rejected', reason);
+    expect(retryCanvas.width).toBe(0);
+  });
+
+  it.each([null, 0, 'stop', undefined])('preserves abort reason %s', async (reason) => {
+    const probe = setup();
+    const request = probe.observe(rasterizeSvgToBlob('<svg />', probe.options));
+    probe.controller.abort(reason);
+    await vi.waitFor(() => expect(request.outcome).toHaveBeenCalledExactlyOnceWith('rejected', probe.controller.signal.reason));
+    await request.settled;
+    probe.cleaned(1);
+  });
+
+  it('uses an AbortError fallback when a pending signal exposes no reason', async () => {
+    const probe = setup();
+    const request = probe.observe(rasterizeSvgToBlob('<svg />', probe.options));
+    Object.defineProperty(probe.controller.signal, 'reason', { value: undefined });
+    probe.controller.abort();
+    await vi.waitFor(() => expect(request.outcome).toHaveBeenCalledExactlyOnceWith('rejected', expect.objectContaining({ name: 'AbortError' })));
+    await request.settled;
+    probe.cleaned(1);
+  });
+
+  it.each(['decode', 'encode', 'canvas to blob', 'canvas to data URL'] as const)('guards the %s await continuation and releases its canvas', async (boundary) => {
+    const probe = setup();
+    const request = probe.observe((boundary === 'canvas to data URL' ? rasterizeSvgToDataUrl : rasterizeSvgToBlob)('<svg />', probe.options));
+    probe.loads[0]();
+    if (boundary === 'encode') {
+      await vi.waitFor(() => expect(probe.encodes).toHaveLength(1));
+      probe.encodes[0](new Blob(['encoded'], { type: 'image/webp' }));
+    } else if (boundary.startsWith('canvas to')) {
+      // svgToCanvas resolves, transferring ownership before its caller continues.
+      await Promise.resolve();
+    }
+    const reason = new Error('Stopped before continuation');
+    probe.controller.abort(reason);
+    await request.settled;
+    expect(request.outcome).toHaveBeenCalledExactlyOnceWith('rejected', reason);
+    if (boundary !== 'encode') expect(probe.toBlob).not.toHaveBeenCalled();
+    expect(probe.toDataURL).not.toHaveBeenCalled();
+    probe.cleaned(boundary === 'encode' ? 2 : 1);
+  });
+
+  it.each(['success', 'decode error', 'src throw', 'encode throw', 'empty', 'mime'] as const)('cleans resources and listeners after %s', async (result) => {
+    const probe = setup();
+    if (result === 'src throw') {
+      vi.stubGlobal('Image', class {
+        onload: (() => void) | null = null;
+        onerror: ((error: unknown) => void) | null = null;
+        removeAttribute = vi.fn();
+        constructor() { probe.images.push(this); }
+        set src(_value: string) { throw new Error('Source assignment failed'); }
+      });
+    }
+    if (result === 'encode throw') probe.toBlob.mockImplementation(() => { throw new Error('Encode failed'); });
+    const request = probe.observe(rasterizeSvgToBlob('<svg />', probe.options));
+    if (result === 'decode error') probe.failures[0]('decode failed');
+    else if (result !== 'src throw') {
+      probe.loads[0]();
+      await vi.waitFor(() => expect(probe.toBlob).toHaveBeenCalledOnce());
+      if (result !== 'encode throw') probe.encodes[0](result === 'empty' ? null : new Blob(['image'], { type: result === 'mime' ? 'image/png' : 'image/webp' }));
+    }
+    await request.settled;
+    expect(request.outcome).toHaveBeenCalledExactlyOnceWith(result === 'success' ? 'resolved' : 'rejected', result === 'success' ? expect.any(Blob) : expect.any(Error));
+    if (result === 'success') expect(probe.toBlob).toHaveBeenCalledWith(expect.any(Function), 'image/webp', 0.75);
+    probe.cleaned(result === 'decode error' || result === 'src throw' ? 1 : 2);
   });
 });

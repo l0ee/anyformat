@@ -10,5 +10,6 @@ describe('Footer', () => {
     expect(html).toContain('https://github.com/l0ee/anyformat/issues');
     expect(html).toContain('Source on GitHub');
     expect(html).toContain('MIT licensed');
+    expect(html).toContain('image-tool-notices.txt');
   });
 });

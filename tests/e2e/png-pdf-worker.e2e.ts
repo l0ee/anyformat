@@ -168,13 +168,13 @@ test('keeps completed PDFs while a paused worker is stopped, ignores late output
   await page.getByRole('button', { name: 'Toggle theme', exact: true }).click();
   await expect.poll(() => page.locator('html').evaluate((element) => element.classList.contains('dark'))).toBe(!darkBefore);
   await page.getByRole('button', { name: 'Stop processing', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Convert all files', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Convert remaining (1)', exact: true })).toBeEnabled();
   expect(await page.evaluate(() => (window as PdfProbe).pdfTerminations)).toBe(1);
   await page.evaluate(() => (window as PdfProbe).releasePdf(1));
   await expect(page.getByRole('button', { name: 'Download second.pdf', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Download first.pdf', exact: true })).toBeVisible();
   await page.evaluate(() => { (window as PdfProbe).pdfReleaseAll = true; });
-  await page.getByRole('button', { name: 'Convert all files', exact: true }).click();
+  await page.getByRole('button', { name: 'Convert remaining (1)', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Download second.pdf', exact: true })).toBeVisible();
   expect(await page.evaluate(() => (window as PdfProbe).pdfTasks.map((task) => task.name)))
     .toEqual(['first.png', 'second.png', 'second.png']);

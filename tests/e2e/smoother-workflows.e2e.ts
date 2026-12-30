@@ -24,13 +24,15 @@ test('stop preserves a completed conversion, discards a late result, and resumes
   await expect(page.getByRole('progressbar', { name: 'Files finished' })).toHaveAttribute('value', '1');
   await expect(page.getByRole('progressbar', { name: 'Converting two.png' })).not.toHaveAttribute('value');
   await page.getByRole('button', { name: 'Stop processing', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Stopping…', exact: true })).toBeDisabled();
+  // Abort releases the queue before the held native encoder responds.
+  const resume = page.getByRole('button', { name: 'Convert remaining (2)', exact: true });
+  await expect(resume).toBeEnabled();
   await page.evaluate(() => (window as unknown as { releaseEncoding?: () => void }).releaseEncoding?.());
   const queue = page.getByRole('region', { name: 'Format conversion queue (3)' });
-  await expect(queue.getByRole('status')).toContainText('2 ready · 0 processing · 1 completed · 0 failed');
+  await expect(queue.getByRole('status', { name: 'Format conversion status' })).toContainText('2 ready · 0 processing · 1 completed · 0 failed');
   await expect(page.getByRole('button', { name: 'Download two.jpg', exact: true })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Convert all files', exact: true }).click();
-  await expect(queue.getByRole('status')).toContainText('0 ready · 0 processing · 3 completed · 0 failed');
+  await resume.click();
+  await expect(queue.getByRole('status', { name: 'Format conversion status' })).toContainText('0 ready · 0 processing · 3 completed · 0 failed');
   await expect(page.getByRole('button', { name: 'Download two.jpg', exact: true })).toBeVisible();
 });
 

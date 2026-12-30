@@ -3,6 +3,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { ResultSizeSummary } from './ResultSizeSummary';
 
 describe('result size comparison', () => {
+  it('uses the same decimal units as the compression limit', () => {
+    const html = renderToStaticMarkup(<ResultSizeSummary sourceBytes={1_000_000} resultBytes={50_000} />);
+    expect(html).toContain('Original: 1.0 MB → Output: 50.0 KB');
+  });
+
   it('reports growth instead of promising compression', () => {
     const html = renderToStaticMarkup(<ResultSizeSummary sourceBytes={1024} resultBytes={1536} />);
     expect(html).toContain('50% larger');

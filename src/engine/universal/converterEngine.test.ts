@@ -15,7 +15,7 @@ vi.mock('../../workers/traceWorkerClient', () => ({
 }));
 
 vi.mock('../svgRasterizer', () => ({
-  rasterizeSvgToBlob: async () => new Blob(['fake_png'], { type: 'image/png' }),
+  rasterizeSvgToBlob: vi.fn(async () => new Blob(['fake_png'], { type: 'image/png' })),
 }));
 
 import {
@@ -25,6 +25,7 @@ import {
   convertSvgToPdf,
 } from '../pdfConverter';
 import { traceWorkerClient } from '../../workers/traceWorkerClient';
+import { rasterizeSvgToBlob } from '../svgRasterizer';
 
 describe('converterEngine with PDF support', () => {
   beforeEach(() => {
@@ -124,6 +125,31 @@ describe('converterEngine with PDF support', () => {
     expect(convertSvgToPdf).toHaveBeenCalledWith('<svg></svg>', { signal: undefined, onStage: expect.any(Function) });
     expect(result.mimeType).toBe('application/pdf');
     expect(result.filename).toBe('vector.pdf');
+  });
+
+  it.each(['png', 'jpg', 'webp'])('passes the SVG signal and unchanged export settings for %s', async (target) => {
+    const signal = new AbortController().signal;
+    const format = target === 'jpg' ? 'jpeg' : target;
+    const result = await convertUniversalFile(new File(['<svg />'], 'vector.svg', { type: 'image/svg+xml' }), target, undefined, { signal });
+    expect(rasterizeSvgToBlob).toHaveBeenCalledExactlyOnceWith('<svg />', { signal, scale: 2, format });
+    expect(result.filename).toBe(`vector.${target}`);
+    expect(result.mimeType).toBe(`image/${format}`);
+  });
+
+  it.each(['png', 'pdf'])('does not publish a stopped SVG %s result or completion progress', async (target) => {
+    const controller = new AbortController();
+    const reason = new Error('Stopped after SVG conversion');
+    const finish = async () => {
+      controller.abort(reason);
+      return new Blob(['late']);
+    };
+    if (target === 'pdf') vi.mocked(convertSvgToPdf).mockImplementationOnce(finish);
+    else vi.mocked(rasterizeSvgToBlob).mockImplementationOnce(finish);
+    const progress = vi.fn();
+    const stage = vi.fn();
+    await expect(convertUniversalFile(new File(['<svg />'], 'vector.svg'), target, progress, { signal: controller.signal, onStage: stage })).rejects.toBe(reason);
+    expect(progress).not.toHaveBeenCalledWith(100);
+    expect(stage).not.toHaveBeenCalledWith('Preparing download…');
   });
 
   it('clamps huge raster image dimensions to canvas limits during raster-to-raster conversion', async () => {
@@ -290,12 +316,15 @@ describe('converterEngine with PDF support', () => {
     expect(canvas.height).toBe(50);
     controller.abort();
     const rejection = expect(request).rejects.toMatchObject({ name: 'AbortError' });
-    finish(new Blob(['late'], { type: 'image/png' }));
     await rejection;
     expect(onProgress).not.toHaveBeenCalledWith(100);
     expect(canvas.width).toBe(0);
     expect(canvas.height).toBe(0);
     expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:stopped');
+    finish(new Blob(['late'], { type: 'image/png' }));
+    await Promise.resolve();
+    expect(onProgress).not.toHaveBeenCalledWith(100);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1);
   });
 
   it.each(['context', 'draw', 'encode', 'empty', 'mime'])('releases resources after canvas %s failure', async (stage) => {
@@ -349,5 +378,191 @@ describe('converterEngine with PDF support', () => {
     });
     await expect(convertUniversalFile(new File(['data'], 'test.png'), 'jpg')).rejects.toThrow('Failed to load image file');
     expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:decode');
+  });
+});
+
+describe('raster callback cancellation lifecycle', () => {
+  function setup(srcThrows = false) {
+    vi.clearAllMocks();
+    const controller = new AbortController();
+    const addListener = vi.spyOn(controller.signal, 'addEventListener');
+    const removeListener = vi.spyOn(controller.signal, 'removeEventListener');
+    const sourceRemoved = vi.fn();
+    let load!: () => void;
+    let failLoad!: () => void;
+    let finishEncode!: (blob: Blob | null) => void;
+    const image = {
+      onload: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      naturalWidth: 100,
+      naturalHeight: 80,
+      set src(_url: string) {
+        load = this.onload!;
+        failLoad = this.onerror!;
+        if (srcThrows) throw new Error('Source assignment failed');
+      },
+      removeAttribute: sourceRemoved,
+    };
+    const context = { fillStyle: '', fillRect: vi.fn(), drawImage: vi.fn() };
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => context),
+      toBlob: vi.fn((callback: (blob: Blob | null) => void) => { finishEncode = callback; }),
+    };
+    const createElement = vi.fn(() => canvas);
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('Image', class { constructor() { return image; } });
+    vi.stubGlobal('document', { createElement });
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:raster', revokeObjectURL });
+    const onProgress = vi.fn();
+    const onStage = vi.fn();
+    const outcome = vi.fn();
+    const request = convertUniversalFile(new File(['data'], 'photo.png'), 'webp', onProgress,
+      { signal: controller.signal, onStage, image: { width: 50, quality: 0.75 } });
+    // Attach both handlers immediately so a prompt abort cannot be unhandled.
+    const observed = request.then(
+      (result) => { outcome('resolved', result); return result; },
+      (reason: unknown) => { outcome('rejected', reason); return undefined; },
+    );
+    const expectListenersReleased = (count: number) => {
+      expect(addListener).toHaveBeenCalledTimes(count);
+      expect(removeListener).toHaveBeenCalledTimes(count);
+      for (const [event, listener] of addListener.mock.calls) {
+        expect(event).toBe('abort');
+        expect(removeListener).toHaveBeenCalledWith('abort', listener);
+      }
+    };
+    const expectCleaned = () => {
+      expect(image.onload).toBeNull();
+      expect(image.onerror).toBeNull();
+      expect(sourceRemoved).toHaveBeenCalledExactlyOnceWith('src');
+      expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:raster');
+      expect(canvas.width).toBe(0);
+      expect(canvas.height).toBe(0);
+    };
+    return {
+      controller, canvas, context, image, createElement, onProgress, onStage, outcome, observed,
+      expectListenersReleased, expectCleaned,
+      ready: () => vi.waitFor(() => expect(load).toBeTypeOf('function')),
+      load: () => load(), failLoad: () => failLoad(), finishEncode: (blob: Blob | null) => finishEncode(blob),
+    };
+  }
+
+  it.each(['decode', 'encode'] as const)('settles an abort during pending %s before its callback and ignores late callbacks', async (pending) => {
+    const probe = setup();
+    await probe.ready();
+    if (pending === 'encode') {
+      probe.load();
+      await vi.waitFor(() => expect(probe.canvas.toBlob).toHaveBeenCalledOnce());
+      expect(probe.canvas.width).toBe(50);
+      expect(probe.canvas.height).toBe(40);
+    }
+    const reason = new Error(`Stopped during ${pending}`);
+    probe.controller.abort(reason);
+    // Do not release the callback to make cancellation settle.
+    await vi.waitFor(() => expect(probe.outcome).toHaveBeenCalledExactlyOnceWith('rejected', reason));
+    await probe.observed;
+    probe.expectCleaned();
+    probe.expectListenersReleased(pending === 'decode' ? 1 : 2);
+    const stages = probe.onStage.mock.calls.slice();
+    if (pending === 'decode') {
+      probe.load();
+      probe.failLoad();
+    } else {
+      probe.finishEncode(new Blob(['late'], { type: 'image/webp' }));
+      probe.finishEncode(null);
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(probe.outcome).toHaveBeenCalledExactlyOnceWith('rejected', reason);
+    expect(probe.onProgress).not.toHaveBeenCalledWith(100);
+    expect(probe.onStage.mock.calls).toEqual(stages);
+    if (pending === 'decode') expect(probe.createElement).not.toHaveBeenCalled();
+    probe.expectCleaned();
+    probe.expectListenersReleased(pending === 'decode' ? 1 : 2);
+  });
+
+  it.each([null, 0, 'stop', undefined])('preserves the prescribed abort reason %s', async (reason) => {
+    const probe = setup();
+    await probe.ready();
+    probe.controller.abort(reason);
+    await vi.waitFor(() => expect(probe.outcome).toHaveBeenCalledExactlyOnceWith('rejected', probe.controller.signal.reason));
+    await probe.observed;
+    if (reason === undefined) expect(probe.controller.signal.reason).toMatchObject({ name: 'AbortError' });
+    probe.expectCleaned();
+    probe.expectListenersReleased(1);
+  });
+
+  it('uses an AbortError when an aborted signal exposes no reason', async () => {
+    const probe = setup();
+    await probe.ready();
+    Object.defineProperty(probe.controller.signal, 'reason', { value: undefined });
+    probe.controller.abort();
+    await vi.waitFor(() => expect(probe.outcome).toHaveBeenCalledExactlyOnceWith('rejected', expect.objectContaining({ name: 'AbortError' })));
+    await probe.observed;
+    probe.expectCleaned();
+    probe.expectListenersReleased(1);
+  });
+
+  it.each(['decode', 'encode'] as const)('keeps the abort guard after a %s callback has resolved', async (completed) => {
+    const probe = setup();
+    await probe.ready();
+    if (completed === 'encode') {
+      probe.load();
+      await vi.waitFor(() => expect(probe.canvas.toBlob).toHaveBeenCalledOnce());
+      probe.finishEncode(new Blob(['encoded'], { type: 'image/webp' }));
+    } else {
+      probe.load();
+    }
+    const reason = new Error('Stopped before the await continuation');
+    probe.controller.abort(reason);
+    await probe.observed;
+    expect(probe.outcome).toHaveBeenCalledExactlyOnceWith('rejected', reason);
+    expect(probe.onProgress).not.toHaveBeenCalledWith(100);
+    probe.expectCleaned();
+    probe.expectListenersReleased(completed === 'decode' ? 1 : 2);
+  });
+
+  it.each(['success', 'decode error', 'src throw', 'encode throw', 'empty', 'mime'] as const)('cleans listeners and resources after %s', async (result) => {
+    const probe = setup(result === 'src throw');
+    await probe.ready();
+    if (result === 'decode error') {
+      probe.failLoad();
+    } else if (result !== 'src throw') {
+      if (result === 'encode throw') probe.canvas.toBlob.mockImplementationOnce(() => { throw new Error('Encode failed'); });
+      probe.load();
+      await vi.waitFor(() => expect(probe.canvas.toBlob).toHaveBeenCalledOnce());
+      if (result !== 'encode throw') {
+        probe.finishEncode(result === 'empty' ? null : new Blob(['encoded'], { type: result === 'mime' ? 'image/png' : 'image/webp' }));
+      }
+    }
+    const converted = await probe.observed;
+    if (result === 'success') {
+      expect(converted?.mimeType).toBe('image/webp');
+      expect(converted?.filename).toBe('photo.webp');
+      expect(converted?.imageOutput).toEqual({ width: 50, height: 40, limited: false });
+      expect(probe.canvas.toBlob).toHaveBeenCalledWith(expect.any(Function), 'image/webp', 0.75);
+      expect(probe.onProgress).toHaveBeenCalledWith(100);
+    } else {
+      const message = {
+        'decode error': 'Failed to load image file',
+        'src throw': 'Source assignment failed',
+        'encode throw': 'Encode failed',
+        empty: 'Failed to convert image to webp',
+        mime: 'Browser returned image/png instead of requested image/webp',
+      }[result];
+      expect(probe.outcome).toHaveBeenCalledExactlyOnceWith('rejected', expect.objectContaining({ message: expect.stringContaining(message) }));
+      expect(probe.onProgress).not.toHaveBeenCalledWith(100);
+    }
+    probe.expectCleaned();
+    probe.expectListenersReleased(result === 'decode error' || result === 'src throw' ? 1 : 2);
+    const outcome = probe.outcome.mock.calls.slice();
+    probe.controller.abort(new Error('Too late'));
+    probe.load();
+    probe.failLoad();
+    await Promise.resolve();
+    expect(probe.outcome.mock.calls).toEqual(outcome);
+    probe.expectCleaned();
   });
 });

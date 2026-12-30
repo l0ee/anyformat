@@ -33,7 +33,7 @@ describe('universal format support', () => {
 
   it('returns only targets supported by every queued source', () => {
     expect(getCommonExportTargets(['png', 'svg'])).toEqual(['jpg', 'webp', 'pdf', 'png']);
-    expect(getCommonExportTargets(['png', 'webp'])).toEqual(['jpg', 'webp', 'svg', 'pdf', 'png']);
+    expect(getCommonExportTargets(['png', 'webp'])).toEqual(['jpg', 'webp', 'svg', 'pdf', 'png', 'avif']);
     expect(getCommonExportTargets(['bmp', 'svg'])).toEqual(['png', 'jpg', 'webp', 'pdf']);
     expect(getCommonExportTargets(['pdf', 'png'])).toEqual(['png', 'jpg', 'webp', 'svg']);
     expect(getCommonExportTargets(['pdf', 'svg'])).toEqual(['png', 'jpg', 'webp']);
