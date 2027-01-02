@@ -24,6 +24,21 @@ describe('optimizeSvg', () => {
     expect(result.savingsPercentage).toBeGreaterThan(0);
   });
 
+  it('compacts generated lines and cubic curves without changing coordinate separators', () => {
+    const path = 'M 0.00 12.30 L 1.01 5.00 C -0.17 4.50, 1.80 -0.33, 12.00 2.50 Z';
+    const input = `<svg><path d="${path}" data-name="café"/></svg>`;
+    const result = optimizeSvg(input);
+    expect(result.svg).toBe('<svg><path d="M0 12.3L1.01 5C-0.17 4.5, 1.8 -0.33, 12 2.5Z" data-name="café"/></svg>');
+    expect(result.originalSize).toBe(new TextEncoder().encode(input).length);
+    expect(result.optimizedSize).toBe(new TextEncoder().encode(result.svg).length);
+    expect(optimizeSvg(input, { precision: 0 }).svg).toContain('d="M0 12L1 5C0 5, 2 0, 12 3Z"');
+  });
+
+  it('keeps general rounding for nonstandard paths and negative zero', () => {
+    const input = '<svg><path d="M -0.00 5.00 L 0.00 2.00 Z"/><path d="m 03.000,-2.678 t 1.00 8.000 z"/></svg>';
+    expect(optimizeSvg(input).svg).toBe('<svg><path d="M0 5L0 2Z"/><path d="m3-2.68t1 8z"/></svg>');
+  });
+
   it('preserves optional content when cleanup options are disabled', () => {
     const result = optimizeSvg(source, {
       removeComments: false,

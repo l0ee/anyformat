@@ -20,7 +20,8 @@ import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { getClipboardImages } from './components/clipboardPaste';
 import { X } from 'lucide-react';
 
-import { convertUniversalFile } from './engine/universal/converterEngine';
+import { convertUniversalFile, preparedSvgDownload } from './engine/universal/converterEngine';
+import { clearSvgTraceCache, prepareSvgTrace } from './engine/universal/svgTraceCache';
 import {
   getDefaultExportTarget,
   getFileExtension,
@@ -43,7 +44,7 @@ import { resetUniversalResult } from './utils/universalResultUtils';
 
 import { traceWorkerClient } from './workers/traceWorkerClient';
 import { extractPalette } from './engine/paletteExtractor';
-import { optimizeSvg } from './engine/svgOptimizer';
+import { optimizeSvgText } from './engine/svgOptimizer';
 import { rasterizeSvgToBlob } from './engine/svgRasterizer';
 import { exportBatchZip, downloadBlob } from './engine/zipExporter';
 
@@ -247,6 +248,7 @@ export const App: React.FC = () => {
     singleAbortControllerRef.current?.abort();
     batchAbortControllerRef.current?.abort();
     universalAbortControllerRef.current?.abort();
+    clearSvgTraceCache();
     pngPdfWorkerClient.dispose();
     if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
     batchItemsRef.current.forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl));
@@ -280,7 +282,6 @@ export const App: React.FC = () => {
   const optOptsRef = useRef(optOpts);
   useEffect(() => { optOptsRef.current = optOpts; }, [optOpts]);
 
-  // Run conversion pipeline with non-blocking async delay & debounce
   const processSingleFile = useCallback(async (processId: number) => {
     if (!selectedFile) return;
     if (processId !== singleProcessIdRef.current) return;
@@ -288,11 +289,6 @@ export const App: React.FC = () => {
     singleAbortControllerRef.current?.abort();
     const abortController = new AbortController();
     singleAbortControllerRef.current = abortController;
-
-    setIsProcessing(true);
-
-    // Give browser UI time to render loading spinner before heavy CPU work
-    await new Promise((resolve) => setTimeout(resolve, 30));
 
     try {
       let rawResultSvg = '';
@@ -336,16 +332,19 @@ export const App: React.FC = () => {
     }
   }, [selectedFile, tracingMode, monoOpts, colorOpts, showToast]);
 
-  // Re-run single processing on file or trace config change with 350ms debounce
+  // Start new files immediately. Only debounce edits to an existing trace.
   useEffect(() => {
     if (!selectedFile) return;
 
     const processId = ++singleProcessIdRef.current;
     setIsProcessing(true);
 
-    const timer = setTimeout(() => {
-      processSingleFile(processId);
-    }, 350);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (singleAbortControllerRef.current) {
+      timer = setTimeout(() => processSingleFile(processId), 350);
+    } else {
+      void processSingleFile(processId);
+    }
 
     return () => {
       clearTimeout(timer);
@@ -357,8 +356,8 @@ export const App: React.FC = () => {
   // Optimize each new trace once, coalescing rapid cleanup setting changes.
   useEffect(() => {
     if (rawSvg) {
-      const optResult = optimizeSvg(rawSvg, debouncedOptOpts);
-      setOptimizedResult({ source: rawSvg, options: debouncedOptOpts, svg: optResult.svg });
+      const svg = optimizeSvgText(rawSvg, debouncedOptOpts);
+      setOptimizedResult({ source: rawSvg, options: debouncedOptOpts, svg });
     }
   }, [rawSvg, debouncedOptOpts]);
 
@@ -578,9 +577,6 @@ export const App: React.FC = () => {
           return updated;
         });
 
-        // Yield thread to UI between batch files
-        await new Promise((resolve) => setTimeout(resolve, 50));
-
         try {
           controller.signal.throwIfAborted();
           setBatchItems((current) => current.map((item) => item.id === currentId ? { ...item, stage: 'Tracing shapes…' } : item));
@@ -588,19 +584,18 @@ export const App: React.FC = () => {
           let width = 0;
           let height = 0;
           if (tracingMode === 'monochrome') {
-            const res = await traceWorkerClient.traceMonochrome(currentFile, monoOpts, controller.signal);
+            const res = await traceWorkerClient.traceMonochrome(currentFile, monoOpts, controller.signal, optOptsRef.current);
             svgRes = res.svg;
             width = res.width;
             height = res.height;
           } else {
-            const res = await traceWorkerClient.traceColor(currentFile, colorOpts, controller.signal);
+            const res = await traceWorkerClient.traceColor(currentFile, colorOpts, controller.signal, optOptsRef.current);
             svgRes = res.svg;
             width = res.width;
             height = res.height;
           }
 
           controller.signal.throwIfAborted();
-          const optRes = optimizeSvg(svgRes, optOptsRef.current);
           finalStatuses.set(currentId, 'completed');
 
           setBatchItems((current) => {
@@ -608,8 +603,8 @@ export const App: React.FC = () => {
               item.id === currentId
                 ? {
                     ...item,
-                    svgResult: optRes.svg,
-                    resultSize: new Blob([optRes.svg]).size,
+                    svgResult: svgRes,
+                    resultSize: new Blob([svgRes]).size,
                     status: 'completed' as const,
                     progress: 100,
                     stage: undefined,
@@ -862,6 +857,9 @@ export const App: React.FC = () => {
     if (isUniversalProcessingRef.current || pdfExport.busy) return;
     const updated = universalItemsRef.current.map((item) => {
       if (item.id !== id || item.targetExt === targetExt || !isSupportedConversion(item.sourceExt, targetExt)) return item;
+      if (targetExt === 'svg' && SUPPORTED_FORMATS[item.sourceExt].category === 'image') {
+        void prepareSvgTrace(item.file);
+      }
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
       return { ...resetUniversalResult(item), targetExt, imageOptions: targetExt === 'png' && item.imageOptions
         ? { ...item.imageOptions, targetBytes: undefined } : item.imageOptions };
@@ -881,6 +879,9 @@ export const App: React.FC = () => {
     }
     const updated = universalItemsRef.current.map((item) => {
       if (item.targetExt === targetExt) return item;
+      if (targetExt === 'svg' && SUPPORTED_FORMATS[item.sourceExt].category === 'image') {
+        void prepareSvgTrace(item.file);
+      }
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
       return { ...resetUniversalResult(item), targetExt, imageOptions: targetExt === 'png' && item.imageOptions
         ? { ...item.imageOptions, targetBytes: undefined } : item.imageOptions };
@@ -903,6 +904,7 @@ export const App: React.FC = () => {
 
   const handleClearCompletedUniversal = () => {
     if (pdfExport.busy) return;
+    clearSvgTraceCache();
     pdfExport.reset();
     setUniversalItems((prev) => {
       prev.forEach((item) => {
@@ -939,6 +941,7 @@ export const App: React.FC = () => {
     pdfExport.reset();
     universalAbortControllerRef.current?.abort();
     heicIntakeRef.current?.abort();
+    clearSvgTraceCache();
     pngPdfWorkerClient.dispose();
     intakeVersionsRef.current.universal++;
     universalItems.forEach((item) => {
@@ -994,6 +997,8 @@ export const App: React.FC = () => {
     const controller = new AbortController();
     universalAbortControllerRef.current = controller;
 
+    // React may not have committed the previous row yet on a cache hit or immediate error.
+    const claimed = new Set<string>();
     let processedCount = 0;
     let failedCount = 0;
 
@@ -1002,7 +1007,8 @@ export const App: React.FC = () => {
         let nextTask: UniversalTaskItem | null = null;
         for (const item of universalItemsRef.current) {
           const isTargeted = ids ? ids.includes(item.id) : true;
-          if (item.status === 'idle' && isTargeted) {
+          if (item.status === 'idle' && isTargeted && !claimed.has(item.id)) {
+            claimed.add(item.id);
             nextTask = { ...item };
             break;
           }
@@ -1021,11 +1027,9 @@ export const App: React.FC = () => {
           )
         );
 
-        await new Promise((resolve) => setTimeout(resolve, 30));
-
         try {
           controller.signal.throwIfAborted();
-          const result = await convertUniversalFile(
+          const result = preparedSvgDownload(currentFile, currentTargetExt) ?? await convertUniversalFile(
             currentFile,
             currentTargetExt,
             (percent) => {

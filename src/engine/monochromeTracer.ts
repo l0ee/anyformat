@@ -2,51 +2,26 @@ import { Point, MonochromeOptions, TraceResult, TurnPolicy } from './types';
 import { restoreTraceDimensions } from '../workers/traceWorkerUtils';
 import { assertImageDecodeDimensions, assertRasterDecodeBudget } from '../utils/imageDecodeLimits';
 
-interface CurveSegment {
-  type: 'line' | 'bezier';
-  c0: Point;
-  c1: Point;
-  c2: Point; // end point
-}
-
 class BitMap {
   w: number;
   h: number;
   data: Uint8Array;
 
-  constructor(w: number, h: number) {
+  constructor(w: number, h: number, mask: Uint8Array, readonly foreground: number) {
     this.w = w;
     this.h = h;
-    this.data = new Uint8Array(w * h);
+    this.data = mask;
   }
 
   get(x: number, y: number): boolean {
     if (x < 0 || x >= this.w || y < 0 || y >= this.h) return false;
-    return this.data[y * this.w + x] === 1;
-  }
-
-  set(x: number, y: number, val: boolean): void {
-    if (x >= 0 && x < this.w && y >= 0 && y < this.h) {
-      this.data[y * this.w + x] = val ? 1 : 0;
-    }
-  }
-
-  flip(x: number, y: number): void {
-    if (x >= 0 && x < this.w && y >= 0 && y < this.h) {
-      this.data[y * this.w + x] ^= 1;
-    }
+    return this.data[y * this.w + x] === this.foreground;
   }
 }
 
-class Path {
-  area: number = 0;
-  sign: '+' | '-' = '+';
-  pt: Point[] = [];
-  lon: Point[] = [];
-  sums: { x: number; y: number; x2: number; xy: number; y2: number }[] = [];
-  m: number = 0;
-  po: number[] = [];
-  curves: CurveSegment[] = [];
+interface Path {
+  area: number;
+  pt: Point[];
 }
 
 export async function loadImageData(file: File, maxDimension: number = 1024): Promise<{ imageData: ImageData; origWidth: number; origHeight: number }> {
@@ -107,53 +82,34 @@ export async function loadImageData(file: File, maxDimension: number = 1024): Pr
 
 export function traceMonochromeFromImageData(
   imageData: ImageData,
-  options: MonochromeOptions = {}
+  options: MonochromeOptions = {},
+  compactPaths = false
 ): TraceResult {
   const threshold = options.threshold ?? 128;
   const invert = options.invert ?? false;
-  const turdSize = options.turdSize ?? 2;
-  const alphaMax = options.alphaMax ?? 1.0;
-  const optTolerance = options.optTolerance ?? 0.2;
-
   const width = imageData.width;
   const height = imageData.height;
 
-  // Binarize
-  const bm = new BitMap(width, height);
+  // Adjacent identical pixels have the same luminance and alpha.
+  const mask = new Uint8Array(width * height);
   const data = imageData.data;
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-    const a = data[i + 3];
-    // Luminance
-    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let isBlack = luminance < threshold;
-    if (invert) isBlack = !isBlack;
-    if (a < 128) isBlack = false; // Transparent treated as background
-    const x = (i / 4) % width;
-    const y = Math.floor((i / 4) / width);
-    bm.set(x, y, isBlack);
-  }
-
-  // Find paths
-  const paths = findPaths(bm, turdSize, options.turnPolicy);
-
-  // Process paths into curves
-  let totalNodes = 0;
-  let svgPathsStr = '';
-
-  for (const path of paths) {
-    processPath(path, alphaMax, optTolerance);
-    const d = curveToSvgPath(path.curves);
-    if (d) {
-      totalNodes += path.curves.length;
-      const strokeAttr = (options.strokeWidth !== undefined && options.strokeWidth > 0)
-        ? ` stroke="${options.blackOnWhite ? '#000000' : 'currentColor'}" stroke-width="${options.strokeWidth}"`
-        : '';
-      svgPathsStr += `<path d="${d}" fill="${options.blackOnWhite ? '#000000' : 'currentColor'}" fill-rule="evenodd"${strokeAttr}/>\n`;
+  const pixels = data.byteOffset % 4 === 0
+    ? new Uint32Array(data.buffer, data.byteOffset, mask.length)
+    : undefined;
+  for (let i = 0; i < mask.length;) {
+    const offset = i * 4;
+    const luminance = 0.2126 * data[offset] + 0.7152 * data[offset + 1] + 0.0722 * data[offset + 2];
+    const foreground = data[offset + 3] >= 128 && (luminance < threshold) !== invert ? 1 : 0;
+    mask[i++] = foreground;
+    if (pixels) {
+      const pixel = pixels[i - 1];
+      while (i < mask.length && pixels[i] === pixel) mask[i++] = foreground;
     }
   }
+
+  const fill = options.blackOnWhite ? '#000000' : 'currentColor';
+  const layer = traceLayers(mask, width, height, [undefined, fill], options, compactPaths)[1]!;
+  const svgPathsStr = layer.paths.join('\n') + (layer.paths.length ? '\n' : '');
 
   const svg = `<!-- Generator: AnyFormat (https://github.com/l0ee/anyformat) by l0ee -->
 <svg xmlns="http://www.w3.org/2000/svg" data-generator="AnyFormat" data-author="l0ee" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">
@@ -164,8 +120,8 @@ ${svgPathsStr}</svg>`;
     svg,
     width,
     height,
-    pathCount: paths.length,
-    nodeCount: totalNodes
+    pathCount: layer.pathCount,
+    nodeCount: layer.nodeCount
   };
 }
 
@@ -198,46 +154,99 @@ export async function traceMonochrome(
   return result;
 }
 
-function findPaths(bm: BitMap, turdSize: number, turnPolicy?: TurnPolicy): Path[] {
-  const paths: Path[] = [];
-  const w = bm.w;
-  const h = bm.h;
+// A contour only visits pixels with its starting label. All layers can therefore
+// share one scan and visited map, preserving row-major order inside each layer.
+export function traceLayers(
+  labels: Uint8Array,
+  w: number,
+  h: number,
+  fills: (string | undefined)[],
+  options: MonochromeOptions,
+  compactPaths = false
+) {
+  const { turdSize = 2, turnPolicy, alphaMax = 1, optTolerance = 0.2, strokeWidth } = options;
+  const layers = fills.map((fill, index) => {
+    if (!fill) return undefined;
+    const stroke = strokeWidth !== undefined && strokeWidth > 0
+      ? ` stroke="${fill}" stroke-width="${strokeWidth}"`
+      : '';
+    return {
+      bitmap: new BitMap(w, h, labels, index),
+      attributes: `fill="${fill}" fill-rule="evenodd"${stroke}`,
+      paths: [] as string[],
+      pathCount: 0,
+      nodeCount: 0,
+    };
+  });
+  if (!layers.some(Boolean)) return layers;
   const visited = new Uint8Array(w * h);
+  const labelWords = new DataView(labels.buffer, labels.byteOffset, labels.byteLength);
+  const visitedWords = new DataView(visited.buffer);
+  const enabled = new Uint8Array(256);
+  layers.forEach((layer, index) => { if (layer) enabled[index] = 1; });
+  const skipUnitLoops = turdSize > 1 && (turnPolicy === undefined || turnPolicy === 'minority');
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      // Find unvisited black pixel on boundary
       const idx = y * w + x;
-      if (bm.data[idx] === 1 && visited[idx] === 0) {
-        // Mark pixel as visited
-        visited[idx] = 1;
+      const label = labels[idx];
+      if (!enabled[label] || visited[idx]) continue;
 
-        // Trace contour boundary
-        const path = findContour(bm, x, y, visited, turnPolicy);
-        if (path && Math.abs(path.area) >= turdSize) {
-          paths.push(path);
+      // These six pixels guarantee four right turns around a unit square,
+      // which fails the area filter. Only the two pixels below are still ahead.
+      if (
+        skipUnitLoops && x > 0 && y > 0 && y + 2 < h &&
+        labels[idx - 1] === label && labels[idx + w] === label && labels[idx + w - 1] === label &&
+        labels[idx - w] === label && labels[idx + 2 * w] === label
+      ) {
+        visited[idx + w] = visited[idx + w - 1] = 1;
+        // Extend the run four squares at a time. A square shares its left
+        // column with its predecessor, so check only the new right column.
+        const packed = label * 0x01010101;
+        let next = idx + 1;
+        while (x + 4 < w && visitedWords.getUint32(next) === 0 &&
+          labelWords.getUint32(next) === packed && labelWords.getUint32(next - w) === packed &&
+          labelWords.getUint32(next + w) === packed && labelWords.getUint32(next + 2 * w) === packed) {
+          visitedWords.setUint32(next + w, 0x01010101);
+          next += 4;
+          x += 4;
         }
+        continue;
+      }
+
+      const layer = layers[label]!;
+      const path = findContour(layer.bitmap, x, y, visited, turnPolicy);
+      if (path && Math.abs(path.area) >= turdSize) {
+        layer.pathCount++;
+        const points = simplifyPolygon(path.pt, alphaMax);
+        const d = curveToSvgPath(points, optTolerance, compactPaths);
+        layer.nodeCount += points.length;
+        layer.paths.push(`<path d="${d}" ${layer.attributes}/>`);
       }
     }
   }
 
-  return paths;
+  return layers;
 }
 
-function countBlackNeighbors(bm: BitMap, cx: number, cy: number): number {
+function hasMajority(bm: BitMap, x: number, y: number): boolean {
+  // The current pixel belongs to the contour. Four of its eight neighbors
+  // must match to reach the five-pixel majority, including at image edges.
+  const { data, foreground, w, h } = bm;
+  const left = Math.max(0, x - 1);
+  const right = Math.min(w - 1, x + 1);
+  const bottom = Math.min(h - 1, y + 1);
   let count = 0;
-  for (let dy = -1; dy <= 1; dy++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      if (bm.get(cx + dx, cy + dy)) {
-        count++;
-      }
+  for (let row = Math.max(0, y - 1); row <= bottom; row++) {
+    const end = row * w + right;
+    for (let i = row * w + left; i <= end; i++) {
+      if (data[i] === foreground && ++count === 5) return true;
     }
   }
-  return count;
+  return false;
 }
 
 function findContour(bm: BitMap, startX: number, startY: number, visited: Uint8Array, turnPolicy?: TurnPolicy): Path | null {
-  const path = new Path();
   const pts: Point[] = [];
   let area = 0;
 
@@ -268,12 +277,10 @@ function findContour(bm: BitMap, startX: number, startY: number, visited: Uint8A
     } else if (turnPolicy === 'left' || turnPolicy === 'black') {
       preferRight = false;
     } else if (turnPolicy === 'majority') {
-      const blackCount = countBlackNeighbors(bm, x, y);
-      preferRight = blackCount < 5;
+      preferRight = !hasMajority(bm, x, y);
     } else {
       // 'minority' or default
-      const blackCount = countBlackNeighbors(bm, x, y);
-      preferRight = blackCount >= 5;
+      preferRight = hasMajority(bm, x, y);
     }
 
     if (preferRight) {
@@ -330,21 +337,7 @@ function findContour(bm: BitMap, startX: number, startY: number, visited: Uint8A
 
   if (pts.length < 3) return null;
 
-  path.pt = pts;
-  path.area = area;
-  path.sign = area > 0 ? '+' : '-';
-  return path;
-}
-
-function processPath(path: Path, alphaMax: number, optTolerance: number): void {
-  const n = path.pt.length;
-  if (n < 3) return;
-
-  // Simplify polygon keypoints
-  const keypoints = simplifyPolygon(path.pt, alphaMax);
-
-  // Fit curves / lines between keypoints
-  path.curves = fitCurves(keypoints, optTolerance);
+  return { pt: pts, area };
 }
 
 function simplifyPolygon(pts: Point[], alphaMax: number): Point[] {
@@ -365,12 +358,12 @@ function simplifyPolygon(pts: Point[], alphaMax: number): Point[] {
     const v2y = next.y - curr.y;
 
     const dot = v1x * v2x + v1y * v2y;
+    // Each step is horizontal, vertical or a turn in place. Nonzero
+    // steps have length one, so only the accumulated segment needs hypot.
+    if ((v2x === 0 && v2y === 0) || (v1x === 0 && v1y === 0)) continue;
     const len1 = Math.hypot(v1x, v1y);
-    const len2 = Math.hypot(v2x, v2y);
 
-    if (len1 === 0 || len2 === 0) continue;
-
-    const cosAngle = dot / (len1 * len2);
+    const cosAngle = dot / len1;
     // If direction changed noticeably, keep corner
     if (cosAngle < 0.95 * alphaMax) {
       result.push(curr);
@@ -381,61 +374,39 @@ function simplifyPolygon(pts: Point[], alphaMax: number): Point[] {
   return result;
 }
 
-function fitCurves(pts: Point[], optTolerance: number): CurveSegment[] {
-  const curves: CurveSegment[] = [];
-  const n = pts.length;
-  if (n < 2) return curves;
+function coordinate(value: number): string {
+  return Number.isInteger(value) ? value + '.00' : value.toFixed(2);
+}
 
+function compactCoordinate(value: number): string {
+  // Vertices are integers and control points lie on sixths. None can fall
+  // halfway between two hundredths, so this agrees with toFixed(2).
+  return String(Math.round(value * 100) / 100);
+}
+
+// Fit and write each segment once without retaining an intermediate curve list.
+function curveToSvgPath(pts: Point[], optTolerance: number, compact: boolean): string {
+  const format = compact ? compactCoordinate : coordinate;
+  const line = compact ? 'L' : ' L ';
+  const cubic = compact ? 'C' : ' C ';
+  const n = pts.length;
+  let d = compact ? 'M' : 'M ';
   for (let i = 0; i < n; i++) {
-    const prev = pts[(i - 1 + n) % n];
     const p0 = pts[i];
     const p1 = pts[(i + 1) % n];
     const p2 = pts[(i + 2) % n];
-
-    // If points are roughly collinear within tolerance, use line
     const cross = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
     if (Math.abs(cross) < optTolerance * 10) {
-      curves.push({
-        type: 'line',
-        c0: p0,
-        c1: p1,
-        c2: p1
-      });
+      if (i === 0) d += format(p0.x) + ' ' + format(p0.y);
+      d += line + format(p1.x) + ' ' + format(p1.y);
     } else {
-      // Smooth Catmull-Rom to Bézier control points (C1 continuous)
-      const ctrl1 = {
-        x: p0.x + (p1.x - prev.x) / 6,
-        y: p0.y + (p1.y - prev.y) / 6
-      };
-      const ctrl2 = {
-        x: p1.x - (p2.x - p0.x) / 6,
-        y: p1.y - (p2.y - p0.y) / 6
-      };
-      curves.push({
-        type: 'bezier',
-        c0: ctrl1,
-        c1: ctrl2,
-        c2: p1
-      });
+      // Catmull-Rom to Bézier. The initial move uses the first control point.
+      const prev = pts[(i - 1 + n) % n];
+      const start = format(p0.x + (p1.x - prev.x) / 6) + ' ' + format(p0.y + (p1.y - prev.y) / 6);
+      const end = format(p1.x - (p2.x - p0.x) / 6) + ' ' + format(p1.y - (p2.y - p0.y) / 6);
+      if (i === 0) d += start;
+      d += cubic + start + ', ' + end + ', ' + format(p1.x) + ' ' + format(p1.y);
     }
   }
-
-  return curves;
-}
-
-function curveToSvgPath(curves: CurveSegment[]): string {
-  if (curves.length === 0) return '';
-
-  let d = `M ${curves[0].c0.x.toFixed(2)} ${curves[0].c0.y.toFixed(2)}`;
-
-  for (const seg of curves) {
-    if (seg.type === 'line') {
-      d += ` L ${seg.c2.x.toFixed(2)} ${seg.c2.y.toFixed(2)}`;
-    } else {
-      d += ` C ${seg.c0.x.toFixed(2)} ${seg.c0.y.toFixed(2)}, ${seg.c1.x.toFixed(2)} ${seg.c1.y.toFixed(2)}, ${seg.c2.x.toFixed(2)} ${seg.c2.y.toFixed(2)}`;
-    }
-  }
-
-  d += ' Z';
-  return d;
+  return d + (compact ? 'Z' : ' Z');
 }

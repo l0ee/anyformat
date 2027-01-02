@@ -8,6 +8,28 @@ import { ConversionOptions, ConversionStage, ImageExportOptions, ImageOutputMeta
 import { calculateOutputDimensions, getImageExportErrors } from './imageTransform';
 import { assertImageDecodeDimensions, assertRasterDecodeBudget } from '../../utils/imageDecodeLimits';
 import { waitForCallback } from '../abortCallback';
+import { getPreparedSvgTrace, reuseSvgTrace } from './svgTraceCache';
+
+interface ConversionResult {
+  blob: Blob;
+  mimeType: string;
+  filename: string;
+  imageOutput?: ImageOutputMetadata;
+}
+
+function svgDownload(baseName: string, blob: Blob): ConversionResult {
+  return { blob, mimeType: 'image/svg+xml', filename: `${baseName}.svg` };
+}
+
+/** A verified repeat can finish in the current event without a processing render. */
+export function preparedSvgDownload(file: File, target: string): ConversionResult | undefined {
+  if (target !== 'svg') return;
+  const blob = getPreparedSvgTrace(file);
+  if (!blob) return;
+  const source = getFileExtension(file.name);
+  if (SUPPORTED_FORMATS[source]?.category !== 'image' || !isSupportedConversion(source, target)) return;
+  return svgDownload(file.name.replace(/\.[^/.]+$/, ''), blob);
+}
 
 /**
  * Universal File Converter Engine
@@ -18,7 +40,7 @@ export async function convertUniversalFile(
   targetExt: string,
   onProgress?: (percent: number) => void,
   options?: ConversionOptions
-): Promise<{ blob: Blob; mimeType: string; filename: string; imageOutput?: ImageOutputMetadata }> {
+): Promise<ConversionResult> {
   const signal = options?.signal;
   const stage = (message: ConversionStage) => {
     signal?.throwIfAborted();
@@ -99,26 +121,31 @@ export async function convertUniversalFile(
 
   // 4. Convert raster input to SVG with the custom tracing worker
   if (targetLower === 'svg') {
-    stage('Tracing shapes…');
-    onProgress?.(40);
-    const traceResult = await traceWorkerClient.traceColor(file, {
-      numberOfColors: 8,
-      quantization: 'kmeans',
-      turdSize: 2,
-      alphaMax: 1.0,
-      blurRadius: 0,
-      maxResolution: 1024,
-    }, signal, {
-      precision: 2,
-      removeComments: true,
-      removeMetadata: true,
-      minify: false,
+    const blob = await reuseSvgTrace(file, signal, async () => {
+      stage('Tracing shapes…');
+      onProgress?.(40);
+      signal?.throwIfAborted();
+      const traceResult = await traceWorkerClient.traceColor(file, {
+        numberOfColors: 8,
+        quantization: 'kmeans',
+        turdSize: 2,
+        alphaMax: 1.0,
+        blurRadius: 0,
+        maxResolution: 1024,
+      }, signal, {
+        precision: 2,
+        removeComments: true,
+        removeMetadata: true,
+        minify: false,
+      });
+      signal?.throwIfAborted();
+      return new Blob([traceResult.svg], { type: 'image/svg+xml' });
     });
     stage('Preparing download…');
     onProgress?.(80);
-    const blob = new Blob([traceResult.svg], { type: 'image/svg+xml' });
+    signal?.throwIfAborted();
     onProgress?.(100);
-    return { blob, mimeType: 'image/svg+xml', filename: `${baseName}.svg` };
+    return svgDownload(baseName, blob);
   }
 
   // 5. Standard raster-to-raster conversion (PNG / JPG / WEBP) via Canvas.

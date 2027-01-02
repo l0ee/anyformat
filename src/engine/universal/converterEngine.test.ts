@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { convertUniversalFile } from './converterEngine';
+import { convertUniversalFile, preparedSvgDownload } from './converterEngine';
+import { clearSvgTraceCache, prepareSvgTrace } from './svgTraceCache';
 
 vi.mock('../pdfConverter', () => ({
   convertPdfToImage: vi.fn().mockResolvedValue(new Blob(['pdf_to_img'], { type: 'image/png' })),
@@ -30,6 +31,7 @@ import { rasterizeSvgToBlob } from '../svgRasterizer';
 describe('converterEngine with PDF support', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearSvgTraceCache();
 
     const mockCanvas = {
       width: 0,
@@ -89,6 +91,50 @@ describe('converterEngine with PDF support', () => {
       blurRadius: 0, maxResolution: 1024,
     }, controller.signal, { precision: 2, removeComments: true, removeMetadata: true, minify: false });
     expect(await result.blob.text()).toBe('<svg></svg>');
+  });
+
+  it('reuses only the traced bytes and prepares the new filename and progress', async () => {
+    const image = (name: string) => new File(['matching pixels'], name, { type: 'image/png' });
+    const first = await convertUniversalFile(image('first.png'), 'svg');
+    const stages: string[] = [];
+    const progress: number[] = [];
+    const next = await convertUniversalFile(image('copy.png'), 'svg', percent => progress.push(percent), {
+      onStage: stage => stages.push(stage),
+    });
+    expect(traceWorkerClient.traceColor).toHaveBeenCalledTimes(1);
+    expect(next.blob).toBe(first.blob);
+    expect(next.filename).toBe('copy.svg');
+    expect(stages).toEqual(['Reading file…', 'Preparing download…']);
+    expect(progress).toEqual([20, 80, 100]);
+  });
+
+  it('only offers prepared downloads for supported raster-to-SVG conversions', async () => {
+    const image = (name: string) => new File(['matching bytes'], name, { type: 'image/png' });
+    const first = await convertUniversalFile(image('first.png'), 'svg');
+    const copy = image('renamed.image.png');
+    expect(preparedSvgDownload(copy, 'svg')).toBeUndefined();
+    await prepareSvgTrace(copy);
+    expect(preparedSvgDownload(copy, 'svg')).toEqual({ ...first, filename: 'renamed.image.svg' });
+    expect(preparedSvgDownload(copy, 'jpg')).toBeUndefined();
+    for (const other of [image('scan.pdf'), image('file.xyz'), image('draw.svg')]) {
+      await prepareSvgTrace(other);
+      expect(preparedSvgDownload(other, 'svg')).toBeUndefined();
+    }
+    expect(traceWorkerClient.traceColor).toHaveBeenCalledTimes(1);
+  });
+
+  it('honors cancellation before starting a new trace and before reporting completion', async () => {
+    const input = new File(['pixels'], 'source.png', { type: 'image/png' });
+    for (const stopAt of [40, 80]) {
+      const controller = new AbortController();
+      const reason = new Error('Stopped');
+      const progress = vi.fn((value: number) => {
+        if (value === stopAt) controller.abort(reason);
+      });
+      await expect(convertUniversalFile(input, 'svg', progress, { signal: controller.signal })).rejects.toBe(reason);
+      expect(progress).not.toHaveBeenCalledWith(100);
+      expect(traceWorkerClient.traceColor).toHaveBeenCalledTimes(stopAt === 40 ? 0 : 1);
+    }
   });
 
   it('dispatches PDF source conversion to SVG (pdf -> svg)', async () => {

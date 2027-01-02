@@ -1,31 +1,14 @@
-import { traceMonochromeFromImageData } from '../engine/monochromeTracer';
-import { traceColorFromImageData } from '../engine/colorTracer';
-import { restoreTraceDimensions } from './traceWorkerUtils';
-import { optimizeSvg } from '../engine/svgOptimizer';
-import { TraceWorkerTask, TraceWorkerResult, TraceResult, MonochromeOptions, ColorTracerOptions } from '../engine/types';
+import type { TraceWorkerTask, TraceWorkerResult } from '../engine/types';
+import { runTrace } from './runTrace';
 
 const ctx: Worker = self as unknown as Worker;
 
 ctx.onmessage = (e: MessageEvent<TraceWorkerTask>) => {
   const task = e.data;
-  const { id, type, imageData, options, origWidth, origHeight } = task;
+  const { id } = task;
 
   try {
-    let result: TraceResult;
-
-    if (type === 'monochrome') {
-      result = traceMonochromeFromImageData(imageData, options as MonochromeOptions);
-      if (origWidth && origHeight && (origWidth !== result.width || origHeight !== result.height)) {
-        result = restoreTraceDimensions(result, origWidth, origHeight);
-      }
-    } else {
-      result = traceColorFromImageData(imageData, options as ColorTracerOptions, origWidth, origHeight);
-    }
-
-    if (task.optimization) {
-      result = { ...result, svg: optimizeSvg(result.svg, task.optimization).svg };
-    }
-
+    const result = runTrace(task);
     const response: TraceWorkerResult = {
       id,
       status: 'success',
