@@ -18,6 +18,33 @@ function createMockImageData(width: number, height: number, fill: [number, numbe
 }
 
 describe('monochromeTracer', () => {
+  it('retains unit contours only when the minimum area allows them', () => {
+    const image = createMockImageData(3, 4, [0, 0, 0, 255]);
+    // Only the right column reaches the top edge. Revisiting a filtered
+    // square would change the start of the remaining outer contour.
+    image.data[3] = 0;
+    image.data[7] = 0;
+    const detailed = traceMonochromeFromImageData(image, { turdSize: 1 });
+    const filtered = traceMonochromeFromImageData(image, { turdSize: 2 });
+    const unitContour = 'M 2.00 1.00 L 2.00 2.00 L 1.00 2.00 L 1.00 1.00';
+
+    expect(detailed.pathCount).toBe(4);
+    expect(detailed.svg).toContain(unitContour);
+    expect(filtered.pathCount).toBe(1);
+    expect(filtered.svg).not.toContain(unitContour);
+    expect(filtered.svg).toContain('M 2.00 3.00 L 2.00 0.00');
+  });
+
+  it('preserves the outer contour when majority turns lead out of a dense region', () => {
+    const image = createMockImageData(4, 4, [0, 0, 0, 255]);
+    // Clear the top-right pixel and the bottom two pixels of the left edge.
+    for (const pixel of [3, 8, 12]) image.data[pixel * 4 + 3] = 0;
+
+    const result = traceMonochromeFromImageData(image, { turnPolicy: 'majority', turdSize: 2 });
+    expect(result.pathCount).toBe(1);
+    expect(result.nodeCount).toBe(10);
+  });
+
   it('does not trace transparent pixels as foreground shapes when invert is enabled', () => {
     // 20x20 image of fully transparent pixels
     const transparentImg = createMockImageData(20, 20, [0, 0, 0, 0]);

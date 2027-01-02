@@ -102,9 +102,9 @@ test('does not publish an old trace released during the settings debounce window
     buffer: Buffer.from(png, 'base64'),
   });
 
-  await page.waitForFunction(() => (window as TraceProbe).__pendingDebounceCount?.() === 1);
-  await page.evaluate(() => (window as TraceProbe).__fireNextDebounce?.());
+  // New files start even while the settings debounce is held.
   await page.waitForFunction(() => (window as TraceProbe).__traceTasks.length === 1);
+  expect(await page.evaluate(() => (window as TraceProbe).__pendingDebounceCount?.())).toBe(0);
   await expect(page.getByRole('status').filter({ hasText: 'Tracing curves & quantizing colors...' })).toBeVisible();
 
   await page.getByRole('button', { name: 'Black & White' }).click();

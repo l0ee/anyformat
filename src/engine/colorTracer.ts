@@ -1,5 +1,5 @@
 import { ColorTracerOptions, PaletteColor, TraceResult } from './types';
-import { traceMonochromeFromImageData, loadImageData } from './monochromeTracer';
+import { traceLayers, loadImageData } from './monochromeTracer';
 
 function createImageDataSafe(data: Uint8ClampedArray, width: number, height: number): ImageData {
   if (typeof ImageData !== 'undefined') {
@@ -76,7 +76,8 @@ export function traceColorFromImageData(
   imageData: ImageData,
   options: ColorTracerOptions = {},
   origWidth?: number,
-  origHeight?: number
+  origHeight?: number,
+  compactPaths = false
 ): TraceResult {
   const oWidth = origWidth ?? imageData.width;
   const oHeight = origHeight ?? imageData.height;
@@ -107,18 +108,10 @@ export function traceColorFromImageData(
 
   const { palette, pixelAssignments } = quantizeKMeans(effectiveImageData, numberOfColors);
 
-  // 2. Count frequencies & compute percentage
+  // 2. Use the final cluster counts, including transparent pixels only in the total.
   const totalPixels = width * height;
-  const colorCounts = new Array(palette.length).fill(0);
-  for (let i = 0; i < pixelAssignments.length; i++) {
-    const assignment = pixelAssignments[i];
-    // 255 is reserved for transparent pixels (the palette is capped at 32 colors).
-    if (assignment < colorCounts.length) colorCounts[assignment]++;
-  }
-
   const paletteColors = palette.map((col, idx) => {
-    const count = colorCounts[idx];
-    const percentage = totalPixels > 0 ? Number(((count / totalPixels) * 100).toFixed(2)) : 0;
+    const percentage = Number(((col.count / totalPixels) * 100).toFixed(2));
     const hex = rgbToHex(col.r, col.g, col.b);
     return {
       r: col.r,
@@ -131,63 +124,28 @@ export function traceColorFromImageData(
     };
   });
 
-  // Sort colors by luminance or area ratio (darkest to lightest or largest to smallest)
+  // Trace all eligible colors together before sorting the output by coverage.
+  const fills = paletteColors.map(color =>
+    color.percentage / 100 < minColorRatio || color.a < 10 ? undefined : color.hex
+  );
+  const layers = traceLayers(pixelAssignments, width, height, fills, { turdSize, alphaMax, optTolerance }, compactPaths);
   paletteColors.sort((a, b) => b.percentage - a.percentage);
 
-  // 3. Trace each color layer using a single reused Uint8ClampedArray buffer to prevent OOM
   let totalPaths = 0;
   let totalNodes = 0;
   let svgLayersStr = '';
-
-  const layerData = new Uint8ClampedArray(width * height * 4);
-  const maskImg = createImageDataSafe(layerData, width, height);
-
   for (const color of paletteColors) {
-    if (color.percentage / 100 < minColorRatio) continue;
-    if (color.a < 10) continue; // Skip near transparent
+    const layer = layers[color.origIdx];
+    if (!layer) continue;
+    totalPaths += layer.pathCount;
+    totalNodes += layer.nodeCount;
+    if (!layer.paths.length) continue;
 
-    const origIdx = color.origIdx;
-
-    // Fill binary mask for this color layer into reused buffer
-    for (let i = 0; i < pixelAssignments.length; i++) {
-      const pixelIdx = pixelAssignments[i];
-      const offset = i * 4;
-      if (pixelIdx === origIdx) {
-        layerData[offset] = 0;       // R
-        layerData[offset + 1] = 0;   // G
-        layerData[offset + 2] = 0;   // B
-        layerData[offset + 3] = 255; // Solid black mask for tracer
-      } else {
-        layerData[offset] = 255;
-        layerData[offset + 1] = 255;
-        layerData[offset + 2] = 255;
-        layerData[offset + 3] = 0;   // Transparent
-      }
-    }
-
-    // Trace layer
-    const trace = traceMonochromeFromImageData(maskImg, {
-      threshold: 128,
-      turdSize,
-      alphaMax,
-      optTolerance,
-      blackOnWhite: false
-    });
-
-    if (trace.pathCount > 0) {
-      totalPaths += trace.pathCount;
-      totalNodes += trace.nodeCount;
-
-      // Extract path string content from monochrome result
-      const pathsContent = extractPathsFromSvg(trace.svg, color.hex);
-      if (pathsContent) {
-        const opacityAttr = color.a < 255 ? ` fill-opacity="${Number((color.a / 255).toFixed(2))}"` : '';
-        const strokeAttr = (options.strokeWidth !== undefined && options.strokeWidth > 0)
-          ? ` stroke="${color.hex}" stroke-width="${options.strokeWidth}"`
-          : '';
-        svgLayersStr += `  <g id="layer-${color.hex.replace('#', '')}" fill="${color.hex}"${opacityAttr}${strokeAttr}>\n${pathsContent}\n  </g>\n`;
-      }
-    }
+    const opacityAttr = color.a < 255 ? ` fill-opacity="${Number((color.a / 255).toFixed(2))}"` : '';
+    const strokeAttr = (options.strokeWidth !== undefined && options.strokeWidth > 0)
+      ? ` stroke="${color.hex}" stroke-width="${options.strokeWidth}"`
+      : '';
+    svgLayersStr += `  <g id="layer-${color.hex.slice(1)}" fill="${color.hex}"${opacityAttr}${strokeAttr}>\n${layer.paths.join('\n')}\n  </g>\n`;
   }
 
   const svg = `<!-- Generator: AnyFormat (https://github.com/l0ee/anyformat) by l0ee -->
@@ -234,17 +192,18 @@ export async function traceColor(
   return traceColorFromImageData(imageData, options, origWidth, origHeight);
 }
 
-interface RGBColor {
+interface ColorCluster {
   r: number;
   g: number;
   b: number;
   a: number;
+  count: number;
 }
 
 function quantizeKMeans(
   imageData: ImageData,
   k: number
-): { palette: RGBColor[]; pixelAssignments: Uint8Array } {
+): { palette: ColorCluster[]; pixelAssignments: Uint8Array } {
   const data = imageData.data;
   const pixelCount = imageData.width * imageData.height;
   const pixelAssignments = new Uint8Array(pixelCount);
@@ -271,7 +230,7 @@ function quantizeKMeans(
   if (sampleCount === 0) {
     pixelAssignments.fill(255);
     return {
-      palette: [{ r: 0, g: 0, b: 0, a: 0 }],
+      palette: [{ r: 0, g: 0, b: 0, a: 0, count: 0 }],
       pixelAssignments
     };
   }
@@ -361,46 +320,104 @@ function quantizeKMeans(
   const finalSumA = new Float64Array(actualK);
   const clusterCounts = new Uint32Array(actualK);
 
-  for (let i = 0; i < pixelCount; i++) {
-    const offset = i * 4;
-    const r = data[offset];
-    const g = data[offset + 1];
-    const b = data[offset + 2];
-    const a = data[offset + 3];
+  // For large palettes, group opaque RGB values into 16 x 16 x 16 cells.
+  // Each cell stores a count and ordered candidate indices. Slot zero holds
+  // the full palette for translucent pixels, small images and small palettes.
+  const useCells = actualK >= 8 && pixelCount >= 65_536;
+  const stride = actualK + 1;
+  const cells = new Uint8Array((useCells ? 4097 : 1) * stride);
+  cells[0] = actualK;
+  for (let i = 0; i < actualK; i++) cells[i + 1] = i;
+  const distances = new Uint32Array(actualK);
 
+  function opaqueCandidates(r: number, g: number, b: number): number {
+    const cell = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+    const slot = (cell + 1) * stride;
+    if (cells[slot]) return slot;
+    const x = (r & 240) + 8;
+    const y = (g & 240) + 8;
+    const z = (b & 240) + 8;
+    let best = 0;
+    for (let c = 0; c < actualK; c++) {
+      const dr = x - centroidsR[c];
+      const dg = y - centroidsG[c];
+      const db = z - centroidsB[c];
+      const da = 255 - centroidsA[c];
+      distances[c] = dr * dr + dg * dg + db * db + da * da;
+      if (distances[c] < distances[best]) best = c;
+    }
+
+    // A difference of squared distances is linear in RGB. Within 8 units of
+    // the cell center on each axis, it can change by at most 16 * delta.
+    // Keep every possible winner, including ties in original palette order.
+    let count = 0;
+    for (let c = 0; c < actualK; c++) {
+      const delta = Math.abs(centroidsR[c] - centroidsR[best]) +
+        Math.abs(centroidsG[c] - centroidsG[best]) + Math.abs(centroidsB[c] - centroidsB[best]);
+      if (distances[c] - distances[best] <= 16 * delta) {
+        count++;
+        cells[slot + count] = c;
+      }
+    }
+    cells[slot] = count;
+    return slot;
+  }
+
+  // Compare whole RGBA pixels for equality only (independent of byte order).
+  // Unaligned input views still take the ordinary per-pixel path.
+  const pixels = data.byteOffset % 4 === 0
+    ? new Uint32Array(data.buffer, data.byteOffset, pixelCount)
+    : undefined;
+  for (let i = 0; i < pixelCount;) {
+    const offset = i * 4;
+    const a = data[offset + 3];
     if (a < 30) {
-      // Keep transparent pixels out of every generated color layer instead of
-      // assigning them to the first palette color.
-      pixelAssignments[i] = 255;
+      pixelAssignments[i++] = 255;
       continue;
     }
 
-    let minDist = Infinity;
-    let closest = 0;
-    for (let c = 0; c < actualK; c++) {
-      const dr = r - centroidsR[c];
-      const dg = g - centroidsG[c];
-      const db = b - centroidsB[c];
-      const da = a - centroidsA[c];
-      const dist = dr * dr + dg * dg + db * db + da * da;
-      if (dist < minDist) {
-        minDist = dist;
-        closest = c;
+    const r = data[offset];
+    const g = data[offset + 1];
+    const b = data[offset + 2];
+    const slot = a === 255 && useCells ? opaqueCandidates(r, g, b) : 0;
+    const count = cells[slot];
+    let closest = cells[slot + 1];
+    if (count > 1) {
+      let minDist = Infinity;
+      for (let j = 1; j <= count; j++) {
+        const c = cells[slot + j];
+        const dr = r - centroidsR[c];
+        const dg = g - centroidsG[c];
+        const db = b - centroidsB[c];
+        const da = a - centroidsA[c];
+        const dist = dr * dr + dg * dg + db * db + da * da;
+        if (dist < minDist) {
+          minDist = dist;
+          closest = c;
+          if (dist === 0) break;
+        }
       }
     }
-    pixelAssignments[i] = closest;
-    finalSumA[closest] += a;
-    clusterCounts[closest]++;
+
+    const start = i;
+    pixelAssignments[i++] = closest;
+    if (pixels) {
+      const pixel = pixels[start];
+      while (i < pixelCount && pixels[i] === pixel) pixelAssignments[i++] = closest;
+    }
+    finalSumA[closest] += a * (i - start);
+    clusterCounts[closest] += i - start;
   }
 
-  const palette: RGBColor[] = [];
+  const palette: ColorCluster[] = [];
   for (let c = 0; c < actualK; c++) {
     const avgA = clusterCounts[c] > 0 ? Math.round(finalSumA[c] / clusterCounts[c]) : centroidsA[c];
     palette.push({
       r: centroidsR[c],
       g: centroidsG[c],
       b: centroidsB[c],
-      a: avgA
+      a: avgA,
+      count: clusterCounts[c]
     });
   }
 
@@ -410,15 +427,4 @@ function quantizeKMeans(
 function rgbToHex(r: number, g: number, b: number): string {
   const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
-}
-
-function extractPathsFromSvg(svg: string, fillColor: string): string {
-  const startIdx = svg.indexOf('<path');
-  if (startIdx === -1) return '';
-  const endIdx = svg.lastIndexOf('/>');
-  if (endIdx === -1) return '';
-
-  const pathsOnly = svg.substring(startIdx, endIdx + 2);
-  return pathsOnly.split('fill="currentColor"').join(`fill="${fillColor}"`)
-                  .split('fill="#000000"').join(`fill="${fillColor}"`);
 }

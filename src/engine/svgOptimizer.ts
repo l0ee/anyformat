@@ -7,10 +7,10 @@ export interface OptimizeResult {
   savingsPercentage: number;
 }
 
-export function optimizeSvg(
+export function optimizeSvgText(
   svgString: string,
   options: OptimizeOptions = {}
-): OptimizeResult {
+): string {
   const precision = options.precision ?? 2;
   const removeComments = options.removeComments ?? true;
   const removeMetadata = options.removeMetadata ?? true;
@@ -18,7 +18,6 @@ export function optimizeSvg(
   const minify = options.minify ?? true;
   const convertColors = options.convertColors ?? true;
 
-  const originalSize = new Blob([svgString]).size;
   let optimized = svgString;
 
   // 1. Remove comments (preserving AnyFormat generator signature)
@@ -41,6 +40,13 @@ export function optimizeSvg(
   // 3. Path data cleanup and coordinate rounding
   if (precision >= 0) {
     optimized = optimized.replace(/\bd="([^"]+)"/g, (_, pathD: string) => {
+      // The tracer writes small coordinates at exactly two decimal places.
+      // Strip padding and command spaces directly when no rounding is needed.
+      if (precision === 2 && !pathD.includes('-0.00') &&
+        /^M (?:[LC] |-?(?:0|[1-9]\d{0,5})\.\d{2},? )+Z$/.test(pathD)) {
+        return `d="${pathD.replace(/ ?([MLCZ]) ?|\.00|(\.\d)0/g, '$1$2')}"`;
+      }
+
       let roundedD = pathD.replace(/(-?\d+\.\d+)/g, numStr => {
         const num = parseFloat(numStr);
         // Round to precision and strip trailing zeros after decimal
@@ -77,6 +83,12 @@ export function optimizeSvg(
       .trim();
   }
 
+  return optimized;
+}
+
+export function optimizeSvg(svgString: string, options: OptimizeOptions = {}): OptimizeResult {
+  const optimized = optimizeSvgText(svgString, options);
+  const originalSize = new Blob([svgString]).size;
   const optimizedSize = new Blob([optimized]).size;
   const savings = Math.max(0, originalSize - optimizedSize);
   const savingsPercentage = originalSize > 0

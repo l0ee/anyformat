@@ -1,5 +1,5 @@
 import { formatFileSize } from '../utils/formatFileSize';
-import React, { useId, useState } from 'react';
+import React, { useId, useMemo, useState } from 'react';
 import { OptimizeOptions } from '../engine/types';
 import { ResultSizeSummary } from './ResultSizeSummary';
 import { PreparedRasterExport } from './PreparedRasterExport';
@@ -49,7 +49,7 @@ export const CodeInspector: React.FC<CodeInspectorProps> = ({
     setTimeout(() => setCopyStatus('idle'), 2000);
   };
 
-  const resultBytes = new Blob([svgContent]).size;
+  const resultBytes = useMemo(() => new Blob([svgContent]).size, [svgContent]);
   const formattedSize = formatFileSize(resultBytes, 2);
 
   return (

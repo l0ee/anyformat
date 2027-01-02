@@ -634,6 +634,31 @@ describe('TraceWorkerClient', () => {
     expect(result.svg).toContain('width="20" height="20"');
   });
 
+  it('forwards optimization options for monochrome traces in both worker and fallback paths', async () => {
+    const client = new TraceWorkerClient();
+    const worker = createWorker();
+    configureWorkers(client, [worker]);
+
+    const optimization = { precision: 2, removeComments: true, removeMetadata: true, minify: false };
+    const pending = client.traceMonochrome(createImageData(8, 8), { threshold: 128 }, undefined, optimization);
+
+    const task = firstTaskFor(worker);
+    expect(task.optimization).toEqual(optimization);
+    const expected = createResult(8, 8);
+    sendResult(worker, {
+      id: task.id,
+      status: 'success',
+      result: expected,
+    });
+    await expect(pending).resolves.toEqual(expected);
+
+    const internals = client as unknown as ClientInternals;
+    internals.isWorkerSupported = false;
+    const fallbackResult = await client.traceMonochrome(createImageData(8, 8), { threshold: 128 }, undefined, optimization);
+    expect(fallbackResult.svg).toContain('Generator: AnyFormat');
+    expect(fallbackResult.svg).not.toContain('<desc>');
+  });
+
   it('preserves original unscaled image dimensions when downsampling a File', async () => {
     const client = new TraceWorkerClient();
     const worker = createWorker();
